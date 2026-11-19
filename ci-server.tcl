@@ -11,6 +11,7 @@ set script_dir [file dirname [file normalize [info script]]]
 source [file join $script_dir wapp wapp.tcl]
 source [file join $script_dir wapp wapp-routes.tcl]
 source [file join $script_dir artifact-path.tcl]
+source [file join $script_dir tmp-sweep.tcl]
 
 # ── Configuration ─────────────────────────────────────────────────────────────
 proc env-or {var default} {
@@ -24,6 +25,8 @@ set CI_WORKERS      [env-or CI_WORKERS 3]
 # Must match ci-run.sh / ci-rsync.sh — a divergent default would make
 # sweep-orphan-worktrees silently scan an empty directory.
 set CI_WORKTREES    [file normalize [env-or CI_WORKTREES /data/john/ci-worktrees]]
+# Per-job TMPDIRs; must match ci-run.sh.
+set CI_TMPROOT      [file normalize [env-or CI_TMPROOT /data/ci/tmp]]
 # Must match ci/e2e-map's CI_FLAKE_E2E_FULLRUN dirname, where the full-run e2e
 # coverage baseline is persisted between jobs.
 set CI_FLAKE        [file normalize [env-or CI_FLAKE [file join $::env(HOME) ci-flake]]]
@@ -735,12 +738,22 @@ proc check-idle-hook {} {
     set was_busy $busy
 }
 
+# Hourly: job tmp folders older than 24 h, then the shared /tmp backstop at 4 h
+# (the build host caps jobs at 2 h).
+proc sweep-tmp {} {
+    global CI_TMPROOT
+    sweep-job-tmp $CI_TMPROOT 86400
+    sweep-host-tmp /tmp 14400
+}
+
 proc maintenance {} {
     global maintenance_ticks
     expire-old-jobs
     check-idle-hook
     sweep-orphan-worktrees
-    if {[incr maintenance_ticks] % 6 == 0} { prune-worktrees; prune-deps }
+    incr maintenance_ticks
+    if {$maintenance_ticks % 6 == 0} { prune-worktrees; prune-deps }
+    if {$maintenance_ticks % 360 == 0} sweep-tmp
     after 10000 maintenance
 }
 

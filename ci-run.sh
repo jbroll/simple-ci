@@ -11,6 +11,7 @@ ID="${1:?ci-run: job ID required}"
 CI_LOGS="${CI_LOGS:-$HOME/ci-logs}"
 CI_WORKSPACE="${CI_WORKSPACE:-$HOME/ci-workspace}"
 CI_WORKTREES="${CI_WORKTREES:-/data/john/ci-worktrees}"
+CI_TMPROOT="${CI_TMPROOT:-/data/ci/tmp}"
 
 STATUSFILE="$CI_LOGS/$ID.status"
 LOGFILE="$CI_LOGS/$ID.log"
@@ -42,6 +43,7 @@ JOBDIR="$CI_WORKTREES/$REPO-$ID"
 WORKTREE="${PREBUILT:-$JOBDIR/$REPO}"
 RUNDIR="${WORKTREE}${SUBDIR:+/$SUBDIR}"
 EXIT_CODE=0
+JOBTMP="$CI_TMPROOT/$ID"
 
 # Kill the job's ENTIRE descendant process tree on exit/kill — by tree AND by
 # session. ci-run.sh runs under setsid ($$ == SID). Two escape hatches must both
@@ -92,6 +94,7 @@ on-term() {
     # A prebuilt worktree from before the nested layout has $CI_WORKTREES as
     # its parent, so remove the parent only when it is this job's own dir.
     [[ "$(dirname "$WORKTREE")" == "$JOBDIR" ]] && rm -rf "$JOBDIR"
+    echo "kept temp files: $JOBTMP" >> "$LOGFILE" 2>/dev/null || true
     exec 9>&- 2>/dev/null || true
     rm -f "${LOCKFILE:-}"
     exit 143
@@ -102,6 +105,12 @@ trap on-term TERM
 exec 9>"$LOCKFILE"
 flock 9
 printf '%s' "$$" >&9
+
+# Job temp files live here, not in the shared /tmp; the server sweeps what a
+# failed or killed job leaves behind.
+mkdir -p "$CI_TMPROOT"
+mkdir -m 700 "$JOBTMP"
+export TMPDIR="$JOBTMP" TMP="$JOBTMP" TEMP="$JOBTMP"
 
 (
     set -e
@@ -140,6 +149,12 @@ printf '%s' "$$" >&9
 # Kill any orphaned descendants in our session that the run script
 # may have spawned in a new process group via setpgid.
 do-cleanup
+
+if [[ $EXIT_CODE -eq 0 ]]; then
+    rm -rf -- "$JOBTMP"
+else
+    echo "kept temp files: $JOBTMP" >> "$LOGFILE"
+fi
 
 FINISHED="$(date -u +%Y-%m-%dT%H:%M:%S)"
 { echo ""; echo "=== exit $EXIT_CODE | $FINISHED ==="; } >> "$LOGFILE"

@@ -57,6 +57,43 @@ refused "rejects a directory"             $wt "coverage"             "*not a fil
 
 file delete -force $tmp
 
+# ── tmp sweep ──
+source [file join [file dirname [file dirname [file normalize [info script]]]] tmp-sweep.tcl]
+
+set sw [file normalize [file join [file dirname [file normalize [info script]]] .. .test-sweep]]
+file delete -force $sw
+file mkdir [file join $sw jobs] [file join $sw tmp]
+proc mk {path age} {
+    file mkdir $path
+    set fd [open [file join $path f] w]; puts $fd x; close $fd
+    file mtime $path [expr {[clock seconds] - $age}]
+}
+set H 3600
+
+mk [file join $sw jobs old] [expr {25 * $H}]
+mk [file join $sw jobs fresh] [expr {23 * $H}]
+sweep-job-tmp [file join $sw jobs] [expr {24 * $H}]
+ok "job tmp: removes an entry older than 24 hours" {![file exists [file join $sw jobs old]]}
+ok "job tmp: keeps an entry younger than 24 hours" {[file exists [file join $sw jobs fresh]]}
+
+foreach n {scripts-abc storage-run-985 playwright_chromiumdev_profile-x playwright-artifacts-y tsx-985 young-abc} {
+    mk [file join $sw tmp $n] [expr {($n eq "young-abc" ? 3 : 5) * $H}]
+}
+sweep-host-tmp [file join $sw tmp] [expr {4 * $H}]
+ok "host tmp: removes an old entry the user owns" {![file exists [file join $sw tmp scripts-abc]]}
+ok "host tmp: keeps an entry younger than 4 hours" {[file exists [file join $sw tmp young-abc]]}
+foreach n {storage-run-985 playwright_chromiumdev_profile-x playwright-artifacts-y tsx-985} {
+    ok "host tmp: skips $n" {[file exists [file join $sw tmp $n]]}
+}
+
+file link -symbolic [file join $sw tmp oldlink] [file join $sw jobs fresh]
+exec touch -h -d "@[expr {[clock seconds] - 5 * $H}]" [file join $sw tmp oldlink]
+sweep-host-tmp [file join $sw tmp] [expr {4 * $H}]
+ok "host tmp: removes a stale symlink without touching its target" \
+    {![file exists [file join $sw tmp oldlink]] && [file exists [file join $sw jobs fresh f]]}
+
+file delete -force $sw
+
 puts ""
 puts "$pass passed, $fail failed"
 exit [expr {$fail == 0 ? 0 : 1}]

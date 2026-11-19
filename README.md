@@ -66,6 +66,12 @@ Each job gets a private job directory, `$CI_WORKTREES/<repo>-<id>/`, holding its
 
 Status and log files are kept for `CI_JOB_TTL` (7 days). Worktrees go much sooner: a passing job's at `CI_WORKTREE_TTL`, any other job's at `CI_FAILED_WORKTREE_TTL` (24 hours), since a failed job's traces and screenshots are what you debug. That cleanup walks status files, so a worktree whose status file is already gone would never be reclaimed. `sweep-orphan-worktrees` scans `$CI_WORKTREES` directly for that case. It only removes `<repo>-<16 hex id>` job directories older than `CI_FAILED_WORKTREE_TTL` with no status file, leaving symlinks and any other name alone. Worktrees from before the nested layout, directly in `$CI_WORKTREES`, are still removed correctly.
 
+### Job temp files
+
+`ci-run.sh` creates `$CI_TMPROOT/<id>` (default `/data/ci/tmp/<id>`, mode 700) and exports `TMPDIR`, `TMP` and `TEMP` to it, so a job's temp files do not land in the shared `/tmp`. A passing job's folder is removed when the job ends. A failed, timed-out or killed job's folder is kept for debugging, and its log ends with `kept temp files: <path>`.
+
+Once an hour the server removes entries in `$CI_TMPROOT` older than 24 hours, which covers kept folders and those of a runner that was killed. It also removes top-level `/tmp` entries owned by the server's user and untouched for 4 hours, except `storage-run-*`, `playwright*` and `tsx-*`. That catches tools that ignore `TMPDIR`. `$CI_TMPROOT` must exist and be writable by the server's user.
+
 ### Sibling dependencies
 
 A repo that consumes another repo through `file:../dep` lists it in `CI_DEPS` in its `ci/simple-ci.conf`:
@@ -145,6 +151,8 @@ npm run test:run
 |---|---|
 | `ci-server.tcl` | Wapp HTTP server; dispatches jobs, serves status, logs and artifacts |
 | `artifact-path.tcl` | Confines a requested artifact path to the job's own worktree |
+| `tmp-sweep.tcl` | Age-based removal of job temp folders and old `/tmp` entries |
+| `test-tmpdir.sh` | Checks `ci-run.sh` creates, removes and keeps job temp folders |
 | `ci-run.sh` | Per-job runner spawned by the server; acquires flock, executes `ci/<script>`, writes final status |
 | `ci-rsync.sh` | Rsync server-side wrapper; creates worktree, writes queued status file, prints job ID |
 | `ci-deps.sh` | `sync` builds and links a job's `CI_DEPS` per SHA; `prune` removes unused SHA directories |
@@ -154,7 +162,7 @@ npm run test:run
 | `simple-ci.conf` | Default configuration template |
 | `ci/smoke` | HTTP API smoke tests; run after deployments |
 | `ci/lint` | shellcheck for all shell scripts |
-| `ci/unit` | Tcl unit tests for artifact path confinement |
+| `ci/unit` | Tcl unit tests for artifact path confinement and the tmp sweep |
 
 ## Setup
 
@@ -213,6 +221,7 @@ Configuration is sourced as shell variables in order; first file found wins:
 | `CI_WORKTREE_TTL` | server | Seconds before a *passing* job's worktree is reclaimed (default: 900; 0 keeps it for `CI_JOB_TTL`) |
 | `CI_FAILED_WORKTREE_TTL` | server | Seconds before any other job's worktree, or an orphaned worktree, is reclaimed (default: 86400; 0 keeps it for `CI_JOB_TTL`) |
 | `CI_WORKTREES` | server, `ci-run.sh`, `ci-rsync.sh` | Root for per-job worktrees; must be identical for all three |
+| `CI_TMPROOT` | server, `ci-run.sh` | Root for per-job `TMPDIR` folders (default: `/data/ci/tmp`); must be identical for both |
 | `CI_DEPS` | `ci-deps.sh` | Space-separated sibling repos to build and link at `../<dep>`; set in the job repo's `ci/simple-ci.conf` |
 | `CI_DEPS_DIR` | `ci-deps.sh` | Root for per-SHA dependency builds; same filesystem as `CI_WORKTREES` (default: `$(dirname $CI_WORKTREES)/ci-deps`) |
 | `CI_JOB_TIMEOUT` | `ci-run.sh` | Max job runtime in seconds (default: 3600) |
@@ -415,6 +424,7 @@ cron {03:00} {
 |---|---|---|
 | `CI_WORKSPACE` | `~/ci-workspace/` | Cloned repos used as worktree bases |
 | `CI_WORKTREES` | `~/ci-worktrees/` | Per-job directories `<repo>-<id>/`, each holding the worktree and dependency links (deleted on `sci clean` or kill) |
+| `CI_TMPROOT` | `/data/ci/tmp/` | Per-job `<id>/` temp folders (removed on pass, kept 24 hours otherwise) |
 | `CI_DEPS_DIR` | `$(dirname $CI_WORKTREES)/ci-deps/` | Read-only `<dep>-<sha>/` builds and `<dep>.lock` files |
 | `CI_LOGS` | `~/ci-logs/` | `<id>.status`, `<id>.log`, `<id>.lock` per job |
 

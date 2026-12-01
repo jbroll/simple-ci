@@ -4,7 +4,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 
-CURL=(curl -sf --connect-timeout 5 --max-time 30)
+CURL=(curl -sf --connect-timeout 5 --max-time 30 -H 'X-CI-Client: 1')
 
 # ── SSH tunnel management ────────────────────────────────────────────────────
 # Tunnels are long-lived: once opened, they persist across sci invocations.

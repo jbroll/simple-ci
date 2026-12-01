@@ -134,12 +134,11 @@ proc json-str {s} {
 }
 
 # ── Routing ───────────────────────────────────────────────────────────────────
-proc wapp-before-dispatch-hook {} {
-    wapp-allow-xorigin-params
-}
-
 proc wapp-route-filter {page} {
     if {![client-allowed]} { json-err "403 Forbidden" "access denied"; return 0 }
+    if {[wapp-param REQUEST_METHOD] eq "POST" && ![wapp-param-exists .hdr:X-CI-CLIENT]} {
+        json-err "403 Forbidden" "X-CI-Client header required"; return 0
+    }
     if {[wapp-param REQUEST_METHOD] eq "OPTIONS"} {
         wapp-reply-code "200 OK"; wapp ""; return 0
     }

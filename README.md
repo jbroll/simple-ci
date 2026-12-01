@@ -339,6 +339,8 @@ fi
 
 The server exposes a self-describing schema at `GET /` in MCP tool format.
 
+Every `POST` must carry the header `X-CI-Client: 1`, otherwise the server answers `403`. A web page cannot send a custom header to another origin without a CORS preflight, which the server does not answer, so only scripts and `curl` can submit or kill jobs. `sci` sends it. Direct callers add `-H 'X-CI-Client: 1'`.
+
 | Method | Path | Description |
 |---|---|---|
 | `POST` | `/job` | Submit a job. Body: `{"repo":"name","commit":"abc123","script":"test","subdir":"optional/path","tag":"optional-handle"}` |

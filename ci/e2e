@@ -57,7 +57,7 @@ no()  { printf 'FAIL: %s\n  %s\n' "$1" "${2:-}"; FAIL=$(( FAIL + 1 )); }
 # Submit a job and block until terminal; echoes "status exit id".
 run_job() {
     local r id st
-    r=$(curl -s -X POST "$URL/job" -H 'Content-Type: application/json' \
+    r=$(curl -s -X POST "$URL/job" -H 'X-CI-Client: 1' -H 'Content-Type: application/json' \
         -d "{\"repo\":\"$1\",\"commit\":\"$2\",\"script\":\"$3\"}")
     id=$(printf '%s' "$r" | jq -r .id)
     for _ in $(seq 1 80); do
@@ -72,6 +72,11 @@ if CI_SERVER_URL="$URL" "$REPO/ci/smoke" >/dev/null 2>&1; then ok "api smoke sui
 
 code=$(curl -s -o /dev/null -w '%{http_code}' -X OPTIONS "$URL/jobs")
 if [[ "$code" == 200 ]]; then ok "OPTIONS preflight → 200"; else no "OPTIONS preflight" "got $code"; fi
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/job" -H 'Content-Type: application/json' \
+    -d "{\"repo\":\"demo\",\"commit\":\"$COMMIT\",\"script\":\"ok\"}")
+if [[ "$code" == 403 ]]; then ok "POST /job without X-CI-Client → 403"; else no "POST /job without X-CI-Client" "got $code"; fi
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/job/0000000000000000/kill")
+if [[ "$code" == 403 ]]; then ok "POST kill without X-CI-Client → 403"; else no "POST kill without X-CI-Client" "got $code"; fi
 if curl -s "$URL/nope" | grep -q '"error"'; then ok "JSON 404 hook"; else no "JSON 404 hook"; fi
 
 read -r st ex id <<<"$(run_job demo "$COMMIT" ok)"

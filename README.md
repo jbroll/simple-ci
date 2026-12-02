@@ -66,6 +66,10 @@ Each job gets a private job directory, `$CI_WORKTREES/<repo>-<id>/`, holding its
 
 Status and log files are kept for `CI_JOB_TTL` (7 days). Worktrees go much sooner: a passing job's at `CI_WORKTREE_TTL`, any other job's at `CI_FAILED_WORKTREE_TTL` (24 hours), since a failed job's traces and screenshots are what you debug. That cleanup walks status files, so a worktree whose status file is already gone would never be reclaimed. `sweep-orphan-worktrees` scans `$CI_WORKTREES` directly for that case. It only removes `<repo>-<16 hex id>` job directories older than `CI_FAILED_WORKTREE_TTL` with no status file, leaving symlinks and any other name alone. Worktrees from before the nested layout, directly in `$CI_WORKTREES`, are still removed correctly.
 
+### npm version
+
+`ci-run.sh` puts the CI user's `~/.local/bin` first on `PATH` and, if `npm -v` there is not 12.x, installs `npm@12` into `~/.local` under a lock (`~/.local-npm.lock`) before the job starts. Every job therefore runs npm 12 whatever the host's system npm is. npm 12 refuses git dependencies unless the repo's `.npmrc` sets `allow-git`, and skips install scripts not listed in `package.json`'s `allowScripts`.
+
 ### Job temp files
 
 `ci-run.sh` creates `$CI_TMPROOT/<id>` (default `/data/ci/tmp/<id>`, mode 700) and exports `TMPDIR`, `TMP` and `TEMP` to it, so a job's temp files do not land in the shared `/tmp`. A passing job's folder is removed when the job ends. A failed, timed-out or killed job's folder is kept for debugging, and its log ends with `kept temp files: <path>`.

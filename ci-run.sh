@@ -8,6 +8,14 @@ ID="${1:?ci-run: job ID required}"
 # shellcheck source=/dev/null
 [ -f "${HOME}/.config/simple-ci/env.sh" ] && . "${HOME}/.config/simple-ci/env.sh"
 
+# The host's system npm is older than the repos need, so jobs use npm 12 from the CI user's ~/.local.
+# The lock keeps concurrent jobs from installing it over each other.
+export PATH="$HOME/.local/bin:$PATH"
+case "$(npm -v 2>/dev/null)" in
+    12.*) ;;
+    *) flock "$HOME/.local-npm.lock" npm install -g --prefix "$HOME/.local" npm@12 >&2; hash -r ;;
+esac
+
 CI_LOGS="${CI_LOGS:-$HOME/ci-logs}"
 CI_WORKSPACE="${CI_WORKSPACE:-$HOME/ci-workspace}"
 CI_WORKTREES="${CI_WORKTREES:-/data/john/ci-worktrees}"

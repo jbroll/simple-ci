@@ -94,6 +94,90 @@ ok "host tmp: removes a stale symlink without touching its target" \
 
 file delete -force $sw
 
+# ── per-repo worktree cap ──
+source [file join [file dirname [file dirname [file normalize [info script]]]] worktree-cap.tcl]
+
+# Minimal mirrors of the ci-server.tcl helpers enforce-worktree-cap calls.
+proc read-file {path} {
+    set fd [open $path r]; set data [read $fd]; close $fd; return $data
+}
+proc job-timestamp {data} {
+    if {[regexp {"finished":"([^"]+)"} $data -> ts]} { return $ts }
+    if {[regexp {"started":"([^"]+)"} $data -> ts]} { return $ts }
+    return ""
+}
+proc parse-iso-time {ts} {
+    set ts [string trimright $ts Z]
+    clock scan $ts -format %Y-%m-%dT%H:%M:%S -gmt 1
+}
+# Record the selection AND delete, so the test asserts real on-disk behavior.
+set capped {}
+proc remove-job-worktree {data} {
+    global capped
+    regexp {"worktree":"([^"]+)"} $data -> wt
+    lappend capped $wt
+    file delete -force $wt
+}
+
+set caproot [file normalize [file join [file dirname [file normalize [info script]]] .. .test-cap]]
+file delete -force $caproot
+file mkdir [file join $caproot logs]
+set CI_LOGS [file join $caproot logs]
+set CI_MAX_WORKTREES_PER_REPO 5
+set now [clock seconds]
+proc capjob {id repo status age {wt 1}} {
+    global CI_LOGS caproot now
+    set ts [clock format [expr {$now - $age}] -format %Y-%m-%dT%H:%M:%S -gmt 1]
+    set wtdir [file join $caproot wt $id]
+    if {$wt} { file mkdir $wtdir }
+    set wfld [expr {$wt ? ",\"worktree\":\"$wtdir\"" : ""}]
+    set fd [open [file join $CI_LOGS ${id}.status] w]
+    puts -nonewline $fd "{\"id\":\"$id\",\"status\":\"$status\",\"repo\":\"$repo\",\"finished\":\"$ts\"$wfld}"
+    close $fd
+    return $wtdir
+}
+# alpha: 7 finished passes, one per minute; plus a live running and a queued job
+set alpha_old {}
+for {set i 0} {$i < 7} {incr i} {
+    lappend alpha_old [capjob "a$i" alpha pass [expr {(6 - $i) * 60}]]
+}
+set runwt [capjob "arun" alpha running 10]
+set qwt [capjob "aque" alpha queued 10]
+# beta: 2 passes, must be untouched (per-repo counting)
+set beta1 [capjob "b0" beta pass 600]
+set beta2 [capjob "b1" beta pass 300]
+# terminal job with no worktree field: skipped, no error
+capjob "nwt" alpha pass 700 0
+
+enforce-worktree-cap
+
+# The two oldest alpha passes (a0, a1) exceed the cap of 5 and lose worktrees...
+ok "cap: reaps worktrees beyond 5 per repo" \
+    {![file exists [lindex $alpha_old 0]] && ![file exists [lindex $alpha_old 1]]}
+# ...while the 5 newest alpha passes keep theirs...
+set kept 1
+foreach w [lrange $alpha_old 2 end] { if {![file exists $w]} { set kept 0 } }
+ok "cap: keeps the 5 newest per repo" {$kept}
+# ...live and queued jobs are never touched...
+ok "cap: never touches running jobs" {[file exists $runwt]}
+ok "cap: never touches queued jobs" {[file exists $qwt]}
+# ...other repos are counted separately...
+ok "cap: counts each repo separately" {[file exists $beta1] && [file exists $beta2]}
+# ...and only worktrees go, never the status records.
+set records 1
+foreach id {a0 a1 a2 a3 a4 a5 a6 arun aque b0 b1 nwt} {
+    if {![file exists [file join $CI_LOGS ${id}.status]]} { set records 0 }
+}
+ok "cap: keeps every status file" {$records}
+
+# A zero cap disables enforcement entirely.
+set CI_MAX_WORKTREES_PER_REPO 0
+set w [capjob "z0" zeta pass 3600]
+enforce-worktree-cap
+ok "cap: 0 disables the cap" {[file exists $w]}
+
+file delete -force $caproot
+
 puts ""
 puts "$pass passed, $fail failed"
 exit [expr {$fail == 0 ? 0 : 1}]

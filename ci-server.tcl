@@ -12,6 +12,7 @@ source [file join $script_dir wapp wapp.tcl]
 source [file join $script_dir wapp wapp-routes.tcl]
 source [file join $script_dir artifact-path.tcl]
 source [file join $script_dir tmp-sweep.tcl]
+source [file join $script_dir worktree-cap.tcl]
 
 # ── Configuration ─────────────────────────────────────────────────────────────
 proc env-or {var default} {
@@ -536,6 +537,10 @@ set CI_WORKTREE_TTL [env-or CI_WORKTREE_TTL 900]
 # A job that did not pass keeps its worktree (traces, screenshots) long enough
 # to debug. Set 0 to keep it for the full CI_JOB_TTL.
 set CI_FAILED_WORKTREE_TTL [env-or CI_FAILED_WORKTREE_TTL 86400]
+# Backstop against dispatch bursts: per repo, only the newest
+# CI_MAX_WORKTREES_PER_REPO terminal-state jobs keep their worktrees, oldest
+# first. Status/log records still live out CI_JOB_TTL. Set 0 to disable.
+set CI_MAX_WORKTREES_PER_REPO [env-or CI_MAX_WORKTREES_PER_REPO 5]
 
 proc effective-ttl {ttl} {
     global CI_JOB_TTL
@@ -748,6 +753,7 @@ proc sweep-tmp {} {
 proc maintenance {} {
     global maintenance_ticks
     expire-old-jobs
+    enforce-worktree-cap
     check-idle-hook
     sweep-orphan-worktrees
     incr maintenance_ticks

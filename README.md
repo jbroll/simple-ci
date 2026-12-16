@@ -42,7 +42,7 @@ Jobs move through states: `queued` → `running` → `pass` | `fail` | `killed`.
 
 > **What actually gets tested: base + overlay.** `ci-rsync.sh` first creates a worktree at `origin/HEAD` (the last commit pushed upstream) as a **base**, then overlays your **entire local working tree** on top via:
 > ```
-> rsync -a $CI_RSYNC_ARGS --filter=':- .gitignore' --exclude=.git . DEST
+> rsync -a --checksum --delete $CI_RSYNC_ARGS --filter=':- .gitignore' --exclude=.git . DEST
 > ```
 > There is **no `--exclude='*'`** — so `-a .` copies every local file that isn't gitignored or `.git`, **including tracked source** (`packages/*/src`, etc.). So the tested tree is **`origin/HEAD` + your local working tree overlaid**, and your **uncommitted/unpushed local changes ARE tested**. You do *not* need to push to GitHub for `sci push` to pick up a local fix.
 >

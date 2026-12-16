@@ -108,7 +108,7 @@ The tested tree is **base plus overlay**, and it is not the commit you just made
 1. **Base** — `git fetch origin`, then `git worktree add <wt> origin/HEAD`. This is a
    starting point only.
 2. **Overlay** — `sci push` rsyncs your entire working tree over that worktree with
-   `--delete`, filtered by `.gitignore` and excluding `.git`.
+   `--checksum --delete`, filtered by `.gitignore` and excluding `.git`.
 
 So the tracked files under test exactly match your working tree, including
 uncommitted and unpushed edits, adds **and** deletes. The base contributes only

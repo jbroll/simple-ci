@@ -89,6 +89,25 @@ else no "worktree nested in its job dir" "worktree=$wt"; fi
 read -r st ex id <<<"$(run_job demo "$COMMIT" bad)"
 if [[ "$st" == fail && "$ex" == 3 ]]; then ok "fail job lifecycle (exit propagated)"; else no "fail job" "status=$st exit=$ex"; fi
 
+# An edit that keeps a file's size and whole-second mtime must still reach the job.
+# The hook gives the base checkout the same mtime as the edited file.
+PUSH_SRC="$WORK/push-src"
+PUSH_HOOK="$CI_WORKSPACE/demo/.git/hooks/post-checkout"
+git clone -q -b master "$WORK/origin.git" "$PUSH_SRC"
+printf '#!/usr/bin/env bash\necho NO\n' > "$PUSH_SRC/ci/ok"
+touch -d '2026-01-01 00:00:00' "$PUSH_SRC/ci/ok"
+printf '#!/bin/sh\ntouch -d "2026-01-01 00:00:00" ci/ok\n' > "$PUSH_HOOK"
+# Stands in for ssh: drops the host and runs the command here.
+printf '#!/bin/sh\nshift\nexec sh -c "$*"\n' > "$WORK/local-rsh"
+chmod +x "$PUSH_HOOK" "$WORK/local-rsh"
+printf 'CI_HOST=local\nCI_SERVER_URL=%s\nCI_REMOTE_SCRIPT=%s\n' "$URL" "$REPO/ci-rsync.sh" > "$WORK/push.conf"
+id=$(cd "$PUSH_SRC" && env HOME="$WORK" XDG_CACHE_HOME="$WORK/cache" CI_CONF="$WORK/push.conf" \
+    CI_RSYNC_ARGS='' RSYNC_RSH="$WORK/local-rsh" "$REPO/sci" push demo/ok 2>"$WORK/push.log") || true
+rm "$PUSH_HOOK"
+if [[ -n "$id" ]] && grep -q 'echo NO' "$CI_WORKTREES/demo-$id/demo/ci/ok"; then
+    ok "push sends an edit with an unchanged size and mtime"
+else no "push sends an edit with an unchanged size and mtime" "id=$id $(cat "$WORK/push.log")"; fi
+
 # Sibling dependencies: app declares CI_DEPS="dep"; ci-deps.sh builds dep at
 # origin/HEAD into $CI_DEPS_DIR/dep-<sha> and links it at <jobdir>/dep.
 git init -q --bare "$WORK/dep.git"

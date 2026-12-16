@@ -18,7 +18,7 @@
 #      ONLY a starting point — NOT what gets tested as-is.
 #   2. OVERLAY: the client's `sci push` rsyncs the developer's ENTIRE local
 #      working tree onto that worktree, WITH --delete so it MIRRORS:
-#        rsync -a --delete $CI_RSYNC_ARGS --filter=':- .gitignore' --exclude=.git . DEST
+#        rsync -a --checksum --delete $CI_RSYNC_ARGS --filter=':- .gitignore' --exclude=.git . DEST
 #      There is NO `--exclude='*'`, so `-a .` copies every local file that is not
 #      gitignored and not .git — INCLUDING tracked source like packages/*/src — and
 #      --delete removes base files your tree lacks, so a locally DELETED file is

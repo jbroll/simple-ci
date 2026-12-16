@@ -384,9 +384,11 @@ cmd_push() {
     # '+' is the separator because every other field's charset excludes it and
     # rsync/ssh pass it through unescaped (a '#' suffix arrives backslash-
     # escaped by the remote-shell quoting layers).
+    # --checksum: rsync otherwise skips a file whose size and whole-second mtime match the
+    # fresh checkout's, and the job tests the old copy.
     # shellcheck disable=SC2086
     rsync --rsync-path="$CI_REMOTE_SCRIPT" \
-        -a --delete ${CI_RSYNC_ARGS:-} --filter=':- .gitignore' --exclude=.git \
+        -a --checksum --delete ${CI_RSYNC_ARGS:-} --filter=':- .gitignore' --exclude=.git \
         . "$CI_HOST:$script_arg${tag:++$tag}" 2>"$tmp" || { cat "$tmp" >&2; exit 1; }
 
     cat "$tmp" >&2

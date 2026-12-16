@@ -117,6 +117,7 @@ printf '%s' "$$" >&9
 # Job temp files live here, not in the shared /tmp; the server sweeps what a
 # failed or killed job leaves behind.
 mkdir -p "$CI_TMPROOT"
+# shellcheck disable=SC2174  # the parent already exists; -p is for a reused job id
 mkdir -p -m 700 "$JOBTMP"
 export TMPDIR="$JOBTMP" TMP="$JOBTMP" TEMP="$JOBTMP"
 

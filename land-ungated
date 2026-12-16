@@ -1,0 +1,1 @@
+no commit hooks: the tests (ci/e2e, ci/lint, ci/smoke) run through sci push simple-ci/<script>

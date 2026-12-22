@@ -138,6 +138,38 @@ curl -s -X POST -H 'X-CI-Client: 1' "$URL/job/$id/kill" >/dev/null
 if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then ok "kill reaches a detached child"
 else no "kill reaches a detached child" "pid=$pid"; fi
 
+# A tag per commit must not hide the previous push from --supersede, whether it is queued or running.
+push_hang() {
+    (cd "$PUSH_SRC" && env HOME="$WORK" XDG_CACHE_HOME="$WORK/cache" CI_CONF="$WORK/push.conf" \
+        CI_RSYNC_ARGS='' RSYNC_RSH="$WORK/local-rsh" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory \
+        GIT_CONFIG_VALUE_0='*' "$REPO/sci" push demo/hang -t "$1" --supersede 2>>"$WORK/push.log")
+}
+job_status() { curl -s "$URL/job/$1" | jq -r '.status // .error'; }
+blockers=()
+rm "$WORK/detached"; mkfifo "$WORK/detached"
+for _ in 1 2 3; do
+    blockers+=("$(curl -s -X POST "$URL/job" -H 'X-CI-Client: 1' \
+        -d "{\"repo\":\"demo\",\"commit\":\"$(git -C "$PUSH_SRC" rev-parse HEAD)\",\"script\":\"hang\"}" | jq -r .id)")
+    timeout 30 head -n1 "$WORK/detached" >/dev/null || true
+done
+first=$(push_hang commit-1) || true
+before=$(job_status "$first")
+second=$(push_hang commit-2) || true
+if [[ "$before/$(job_status "$first")/$(job_status "$second")" == queued/killed/queued ]]
+then ok "supersede kills a queued job with another tag"
+else no "supersede kills a queued job with another tag" "$before/$(job_status "$first")/$(job_status "$second")"; fi
+if [[ -n "$first" && ! -e "$CI_WORKTREES/demo-$first" ]]; then ok "killing a queued job removes its checkout"
+else no "killing a queued job removes its checkout" "first=$first"; fi
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'X-CI-Client: 1' "$URL/job/$first/kill")
+if [[ "$code" == 409 ]]; then ok "kill a finished job → 409"; else no "kill a finished job" "got $code"; fi
+err=$(env HOME="$WORK" CI_CONF="$WORK/push.conf" "$REPO/sci" kill "$first" 2>&1) || true
+if [[ "$err" == *"not queued or running"* ]]; then ok "sci kill prints the server's reason"
+else no "sci kill prints the server's reason" "$err"; fi
+for id in "$second" "${blockers[@]}"; do
+    curl -s -X POST -H 'X-CI-Client: 1' "$URL/job/$id/kill" >/dev/null
+    [[ ! -e "$CI_LOGS/$id.lock" ]] || flock -w 30 "$CI_LOGS/$id.lock" true
+done
+
 # Sibling dependencies: app declares CI_DEPS="dep"; ci-deps.sh builds dep at
 # origin/HEAD into $CI_DEPS_DIR/dep-<sha> and links it at <jobdir>/dep.
 git init -q --bare "$WORK/dep.git"

@@ -134,7 +134,7 @@ Usage: sci push REPO[/SUBDIR]/SCRIPT [-t TAG|--tag TAG] [--supersede]
   -t TAG        human tag for this job (^[a-zA-Z0-9._-]{1,64}$). Shown by
                 sci stat and usable anywhere a job ID works while unique.
   --supersede   kill this session's previous job (same worktree path and
-                script) if it is still queued or running, then queue.
+                script, whatever its tag) if it is queued or running, then queue.
 
   Each push queues an independent job; earlier jobs keep running.
   Concurrent pushes from one session are serialized by a lock.
@@ -168,7 +168,7 @@ EOF
         kill) cat <<'EOF'
 Usage: sci kill JOB-ID|TAG
 
-  Send SIGTERM to a running job and mark it killed.
+  Drop a queued job, or stop a running one, and mark it killed.
 EOF
             ;;
         clean) cat <<'EOF'
@@ -210,7 +210,7 @@ Commands:
   push   REPO[/SUBDIR]/SCRIPT [-t TAG]            submit a job via rsync
   wait   JOB-ID|TAG                              wait for job, print summary (pass: 1 line; fail: filtered extract)
   log    JOB-ID|TAG                              print the full raw job log
-  kill   JOB-ID|TAG                              kill a running job
+  kill   JOB-ID|TAG                              kill a queued or running job
   clean  [-s STATUS] [-a] [-n] [-k COUNT]         remove completed jobs
   artifact JOB-ID PATH                            print a file from the job's worktree
   baseline REPO                                   print a repo's e2e coverage baseline as JSON
@@ -335,11 +335,11 @@ cmd_push() {
         echo "sci push: tag must match ^[a-zA-Z0-9._-]{1,64}\$: $tag" >&2
         exit 1
     fi
-    local session_dir sha session_file lock_file
+    local session_dir session_file lock_file
     session_dir=$(_session_dir)
-    sha=$(_session_sha "$script_arg${tag:+|$tag}")
-    session_file="$session_dir/$sha.job"
-    lock_file="$session_dir/$sha.lock"
+    # No tag here: --supersede must find the previous push when each has its own tag.
+    session_file="$session_dir/$(_session_sha "$script_arg").job"
+    lock_file="$session_dir/$(_session_sha "$script_arg${tag:+|$tag}").lock"
 
     mkdir -p "$session_dir"
 
@@ -363,7 +363,8 @@ cmd_push() {
             case "$existing_state" in
                 queued|running)
                     echo "sci: superseding previous session job $existing ($existing_state)" >&2
-                    "${CURL[@]}" -X POST "$CI_SERVER_URL/job/$existing/kill" >/dev/null 2>&1 || true
+                    "${CURL[@]}" -X POST "$CI_SERVER_URL/job/$existing/kill" >/dev/null ||
+                        echo "sci: could not kill $existing; it will still run" >&2
                     ;;
             esac
         fi
@@ -538,7 +539,7 @@ cmd_kill() {
     if [[ $# -ne 1 ]]; then cmd_help kill >&2; exit 1; fi
 
     local resp
-    resp=$("${CURL[@]}" -X POST "$CI_SERVER_URL/job/$1/kill" 2>/dev/null || true)
+    resp=$("${CURL[@]}" --no-fail -X POST "$CI_SERVER_URL/job/$1/kill" 2>/dev/null || true)
     if printf '%s' "$resp" | jq -e 'has("killed")' >/dev/null 2>&1; then
         printf 'killed: %s\n' "$(printf '%s' "$resp" | jq -r '.killed')"
     else

@@ -188,7 +188,7 @@ proc get-body {} {
 # ── Routes ────────────────────────────────────────────────────────────────────
 
 # POST /job              body: {"repo":"...","commit":"...","script":"..."}
-# POST /job/:id/kill    — SIGTERM ci-run.sh via PID stored in lock file
+# POST /job/:id/kill    — drop a queued job, or SIGTERM ci-run.sh via PID stored in lock file
 #
 # Both use POST to page "job", so wapp-route would collide if defined separately.
 # Dispatch on PATH_TAIL: empty → create, "<id>/kill" → kill.
@@ -253,8 +253,15 @@ wapp-route POST /job {
         }
         set sf [status-file $id]
         set data [read-file $sf]
+        set finished [clock format [clock seconds] -format %Y-%m-%dT%H:%M:%S -gmt 1]
+        if {[regsub {"status":"queued"} $data "\"status\":\"killed\",\"finished\":\"$finished\"" killed]} {
+            atomic-write $sf $killed
+            remove-job-worktree $data
+            json-ok "{\"killed\":\"$id\"}"
+            return
+        }
         if {![regexp {"status":"running"} $data]} {
-            json-err "409 Conflict" "job is not running"
+            json-err "409 Conflict" "job is not queued or running"
             return
         }
         set lf [lock-file $id]
@@ -270,7 +277,6 @@ wapp-route POST /job {
         # Only ci-run.sh: it walks the job's process tree to find detached children,
         # and signalling the whole group would break the tree first.
         catch {exec kill -TERM $pid}
-        set finished [clock format [clock seconds] -format %Y-%m-%dT%H:%M:%S -gmt 1]
         regsub {"status":"running"} $data "\"status\":\"killed\",\"finished\":\"$finished\"" data
         atomic-write $sf $data
         json-ok "{\"killed\":\"$id\"}"

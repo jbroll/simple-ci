@@ -299,7 +299,7 @@ sci <command> [options]
   stat   [-w [INTERVAL]] [-n COUNT] [-s STATUS]   show job status table
   push   REPO[/SUBDIR]/SCRIPT [-t TAG]            submit a job via rsync
   wait   JOB-ID|TAG                              wait for job, print log
-  kill   JOB-ID|TAG                              kill a running job
+  kill   JOB-ID|TAG                              kill a queued or running job
   clean  [-s STATUS] [-a] [-n] [-k COUNT]         remove completed jobs
   artifact JOB-ID|TAG PATH                       print a file from the job's worktree
   baseline REPO                                   print a repo's e2e coverage baseline as JSON
@@ -334,7 +334,7 @@ sci stat -w 2     # refresh every 2s
 sci stat -s running
 ```
 
-### Kill a running job
+### Kill a queued or running job
 
 ```bash
 sci kill <JOB-ID>    # full or 4+ char prefix
@@ -382,7 +382,7 @@ Every `POST` must carry the header `X-CI-Client: 1`, otherwise the server answer
 |---|---|---|
 | `POST` | `/job` | Submit a job. Body: `{"repo":"name","commit":"abc123","script":"test","subdir":"optional/path","tag":"optional-handle"}` |
 | `GET` | `/job/:id` | Job status object |
-| `POST` | `/job/:id/kill` | Send SIGTERM to a running job; marks status `killed` |
+| `POST` | `/job/:id/kill` | Drop a queued job, or send SIGTERM to a running one; marks status `killed` |
 | `DELETE` | `/job/:id` | Remove status and log files (non-running jobs only) |
 | `GET` | `/log/:id` | Full stdout+stderr log |
 | `GET` | `/artifact/:id/:path` | A file the job produced, by path relative to its worktree |

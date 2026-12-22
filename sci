@@ -119,7 +119,8 @@ Usage: sci stat [-w [INTERVAL]] [-n COUNT] [-s STATUS]
   Show job status table.
 
   -w [INTERVAL]   watch mode, refresh every INTERVAL seconds (default 5)
-  -n COUNT        show last COUNT jobs (default 20)
+  -n COUNT        show COUNT jobs: running, queued, then the last finished
+                  (default 20)
   -s STATUS       filter by status: queued, running, pass, fail, killed, stale
 EOF
             ;;
@@ -271,7 +272,7 @@ cmd_stat() {
         .jobs
         | if $filter != "" then map(select(.status == $filter)) else . end
         | sort_by([
-            (if .status == "running" then 0 else 1 end),
+            (if .status == "running" then 0 elif .status == "queued" then 1 else 2 end),
             (if .status == "running" then -(.started + "Z" | fromdateiso8601)
              elif .finished          then -(.finished + "Z" | fromdateiso8601)
              else 0 end)

@@ -154,6 +154,9 @@ for _ in 1 2 3; do
 done
 first=$(push_hang commit-1) || true
 before=$(job_status "$first")
+listed=$(env HOME="$WORK" CI_CONF="$WORK/push.conf" "$REPO/sci" stat -n 4)
+if [[ "$listed" == *"${first:0:8}  queued"* ]]; then ok "stat lists a queued job ahead of finished ones"
+else no "stat lists a queued job ahead of finished ones" "$listed"; fi
 second=$(push_hang commit-2) || true
 if [[ "$before/$(job_status "$first")/$(job_status "$second")" == queued/killed/queued ]]
 then ok "supersede kills a queued job with another tag"

@@ -24,16 +24,18 @@ The old individual scripts (`ci-push.sh`, `ci-wait.sh`, `ci-stat.sh`, `ci-kill.s
 
 `ci-run.sh` executes `$WORKTREE/ci/$SCRIPT` directly — there is no implicit `npm install` or any other setup step. Each repo owns its full build and test invocation inside its `ci/` script. The runner:
 
-1. Creates a git worktree at `$CI_WORKTREES/<repo>-<id>/<repo>` (or uses the prebuilt rsync worktree)
-2. Checks that `ci/$SCRIPT` exists and is executable
+1. Checks the commit out at `$CI_WORKTREES/<repo>-<id>/<repo>` (or uses the prebuilt rsync tree), and fetches the clones of its `CI_DEPS`
+2. Starts `ci-job.sh` as `$CI_JOB_USER`, which checks that `ci/$SCRIPT` exists and is executable
 3. Runs `ci-deps.sh sync`: for each repo in the worktree's `CI_DEPS` (from `ci/simple-ci.conf`), builds its `origin/HEAD` once into read-only `$CI_DEPS_DIR/<dep>-<sha>` with the dependency's own `ci/build`, symlinks it at `<jobdir>/<dep>`, and logs `dep: <dep> <sha>`. Any failure fails the job; there is no fallback to an older SHA
-4. `cd`s to `$RUNDIR` (worktree root, or `$WORKTREE/$SUBDIR` if subdir is set)
+4. `cd`s to the worktree root ( or `$WORKTREE/$SUBDIR` if subdir is set)
 5. Executes `ci/$SCRIPT` with a `CI_JOB_TIMEOUT` (default 3600s) deadline, with `--kill-after=10` for a hard SIGKILL after the grace period
 
 ## Gotchas
 
-- **`sci push` tests your local working tree, NOT the pushed commit.** `ci-rsync.sh` creates a worktree at `origin/HEAD` (the base) and then rsyncs your **entire local working tree** onto it with `--delete` (`rsync -a --checksum --delete $CI_RSYNC_ARGS --filter=':- .gitignore' --exclude=.git .`), so the worktree's tracked files **mirror yours exactly**. **Local uncommitted/unpushed changes — adds, edits, AND deletes — are all tested**; you do NOT need to push to GitHub for a local fix to be picked up. (`--delete` skips excluded paths, so `.git` and gitignored artifacts like `node_modules`/`dist` are left intact.) The `Preparing worktree (detached HEAD <sha>)` line is just the base. `CI_RSYNC_ARGS --include` rules only force gitignored corpora into the overlay; they don't restrict it. To test exactly a committed commit with no overlay, use the HTTP path (`POST /job` with repo+commit+script). See the `ci-rsync.sh` header comment for the full explanation.
+- **`sci push` tests your local working tree, NOT the pushed commit.** `ci-rsync.sh` checks out `origin/HEAD` (the base) and then rsyncs your **entire local working tree** onto it with `--delete` (`rsync -a --checksum --delete $CI_RSYNC_ARGS --filter=':- .gitignore' --exclude=.git .`), so the worktree's tracked files **mirror yours exactly**. **Local uncommitted/unpushed changes — adds, edits, AND deletes — are all tested**; you do NOT need to push to GitHub for a local fix to be picked up. (`--delete` skips excluded paths, so `.git` and gitignored artifacts like `node_modules`/`dist` are left intact.) The `checked out <sha>` line is just the base. `CI_RSYNC_ARGS --include` rules only force gitignored corpora into the overlay; they don't restrict it. To test exactly a committed commit with no overlay, use the HTTP path (`POST /job` with repo+commit+script). See the `ci-rsync.sh` header comment for the full explanation.
 - **Nested worktree layout**: the job dir `$CI_WORKTREES/<repo>-<id>/` is the worktree's parent so `file:../dep` resolves per job. The status `worktree` field is the inner `<repo>` path; cleanup removes the job dir too and still handles old flat-layout worktrees.
+- **Two users**: with `CI_JOB_USER` set, anything that runs repo code or reads, writes or deletes in a job's tree must go through `as_job` (bash) or `as-job` (Tcl). That includes sourcing a repo's `ci/simple-ci.conf` and following a path inside a worktree. The server's user must never run git in a job's tree. See README "Job user".
+- **Kill signals only `ci-run.sh`**: signalling its group first would orphan detached children before `do-cleanup` has walked the tree.
 - **Dependency SHA dirs are read-only and share hardlinked `node_modules` files**: never `chmod -R u+w` one (that unlocks every SHA sharing the inodes); make only directories writable before removal. A consumer's `npm install` that writes into a `file:` dependency fails the job.
 - **`-server` not `-local`**: Wapp's `-local` tries to open a browser. Always use `-server <addr>:<port>`.
 - **`set -e` + exit codes**: `cmd || VAR=$?` to capture exit code under `set -e`; a bare command followed by `$?` on the next line will never see a non-zero value.

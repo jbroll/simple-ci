@@ -10,7 +10,7 @@ Putting a repo on CI for the first time: **[`docs/quickstart.md`](docs/quickstar
 Developer machine                       Build host
 ─────────────────                       ────────────────────────────────
 sci push ────rsync──────────────────▶ ci-rsync.sh
-                                            │ creates git worktree
+                                            │ checks out origin/HEAD, rsyncs onto it
                                             │ writes queued status file
                                             ▼
                                        ~/ci-logs/<id>.status  (queued)
@@ -22,8 +22,9 @@ sci push ────rsync──────────────────
                                             ▼
                                        ci-run.sh  (per-job, up to CI_WORKERS)
                                             │ acquires flock, writes PID
-                                            │ ci-deps.sh sync: builds + links CI_DEPS
-                                            │ executes ci/<script>
+                                            │ fetches the repo and CI_DEPS clones
+                                            │ ci-job.sh: builds + links CI_DEPS,
+                                            │   executes ci/<script>
                                             │ writes log + final status
                                             ▼
                                        ~/ci-logs/<id>.{log,status,lock}
@@ -38,9 +39,9 @@ Jobs move through states: `queued` → `running` → `pass` | `fail` | `killed`.
 
 ### Two submission paths
 
-**rsync path** (`sci push` + `ci-rsync.sh`): The developer's working tree is rsynced directly into a fresh git worktree on the build host. Useful for testing uncommitted changes or gitignored files (e.g. generated test data). This is the primary path.
+**rsync path** (`sci push` + `ci-rsync.sh`): The developer's working tree is rsynced directly into a fresh checkout on the build host. Useful for testing uncommitted changes or gitignored files (e.g. generated test data). This is the primary path.
 
-> **What actually gets tested: base + overlay.** `ci-rsync.sh` first creates a worktree at `origin/HEAD` (the last commit pushed upstream) as a **base**, then overlays your **entire local working tree** on top via:
+> **What actually gets tested: base + overlay.** `ci-rsync.sh` first checks out `origin/HEAD` (the last commit pushed upstream) as a **base**, then overlays your **entire local working tree** on top via:
 > ```
 > rsync -a --checksum --delete $CI_RSYNC_ARGS --filter=':- .gitignore' --exclude=.git . DEST
 > ```
@@ -48,9 +49,9 @@ Jobs move through states: `queued` → `running` → `pass` | `fail` | `killed`.
 >
 > The `CI_RSYNC_ARGS --include` rules in a repo's `ci/simple-ci.conf` exist **only** to force gitignored directories (e.g. generated example/test corpora) *into* the overlay despite the `.gitignore` filter — they do **not** restrict the overlay to those paths.
 >
-> Common misconception: the `Preparing worktree (detached HEAD <sha>)` line means `<sha>` is just the **base**, not "the commit that gets tested." To test *only* a committed commit with no local overlay, use the HTTP path below.
+> Common misconception: the `checked out <sha>` line means `<sha>` is just the **base**, not "the commit that gets tested." To test *only* a committed commit with no local overlay, use the HTTP path below.
 
-**HTTP path** (`POST /job`): Submit a repo name, commit hash, and script name. The server fetches the commit from the upstream remote and creates a worktree from it — **no local overlay**, so this tests exactly the committed source. Useful for post-merge validation or triggering from other scripts.
+**HTTP path** (`POST /job`): Submit a repo name, commit hash, and script name. The server fetches the commit from the upstream remote and checks it out — **no local overlay**, so this tests exactly the committed source. Useful for post-merge validation or triggering from other scripts.
 
 ### Job dispatch
 
@@ -58,23 +59,49 @@ Jobs move through states: `queued` → `running` → `pass` | `fail` | `killed`.
 
 ### Concurrency
 
-Up to `CI_WORKERS` (default 3) `ci-run.sh` processes run concurrently. Each is its own session leader (via `setsid`), with PID == PGID == SID, which allows clean session-wide kill when a job is cancelled.
+Up to `CI_WORKERS` (default 3) `ci-run.sh` processes run concurrently. Each is its own session leader (via `setsid`), with PID == PGID == SID. A kill signals only `ci-run.sh`, which walks the job's process tree and its session and stops both, so a child in a session of its own (Playwright's web servers) goes too.
 
 ### Job isolation
 
-Each job gets a private job directory, `$CI_WORKTREES/<repo>-<id>/`, holding its git worktree at `$CI_WORKTREES/<repo>-<id>/<repo>/`. The status file's `worktree` field names the inner git worktree. The job directory exists so a `file:../dep` path resolves to a per-job location instead of one every job shares; see [Sibling dependencies](#sibling-dependencies). The worktree is kept after the job completes so artifacts can be retrieved, and is removed with its job directory when the job is deleted via `sci clean` (or immediately on kill). The runner executes `ci/<script>` from the repo's worktree. Each repo owns its own setup, dependency installation, and test invocation inside that script.
+Each job gets a private job directory, `$CI_WORKTREES/<repo>-<id>/`, holding its checkout at `$CI_WORKTREES/<repo>-<id>/<repo>/`. The status file's `worktree` field names the checkout. `ci-checkout.sh` gives it a `.git` of its own that borrows the clone's objects and copies its `origin` refs and tags, so a job can commit without writing to the clone in `$CI_WORKSPACE`. The job directory exists so a `file:../dep` path resolves to a per-job location instead of one every job shares; see [Sibling dependencies](#sibling-dependencies). The worktree is kept after the job completes so artifacts can be retrieved, and is removed with its job directory when the job is deleted via `sci clean` (or immediately on kill). The runner executes `ci/<script>` from the repo's worktree. Each repo owns its own setup, dependency installation, and test invocation inside that script.
 
 Status and log files are kept for `CI_JOB_TTL` (7 days). Worktrees go much sooner: a passing job's at `CI_WORKTREE_TTL`, any other job's at `CI_FAILED_WORKTREE_TTL` (24 hours), since a failed job's traces and screenshots are what you debug. That cleanup walks status files, so a worktree whose status file is already gone would never be reclaimed. `sweep-orphan-worktrees` scans `$CI_WORKTREES` directly for that case. It only removes `<repo>-<16 hex id>` job directories older than `CI_FAILED_WORKTREE_TTL` with no status file, leaving symlinks and any other name alone. Worktrees from before the nested layout, directly in `$CI_WORKTREES`, are still removed correctly. As a backstop against dispatch bursts, every maintenance sweep also enforces `CI_MAX_WORKTREES_PER_REPO` (default 5): per repo, only the newest terminal-state jobs keep their worktrees, oldest first. Status and log records still live out their full `CI_JOB_TTL`; set the cap to 0 to disable it.
 
+### Job user
+
+By default jobs run as the server's own user and can read everything it can: its environment, its ssh keys, its config. With `CI_JOB_USER` set, everything that runs repo code or touches a job's files runs as that user through `sudo -n -H -u $CI_JOB_USER`. The server's user keeps the clones, the logs and status files, and all `git fetch`es.
+
+| Runs as the server's user | Runs as `$CI_JOB_USER` |
+|---|---|
+| `ci-server.tcl`, `ci-rsync.sh`, `ci-run.sh`, `ci-deps.sh fetch` | `ci-checkout.sh`, the receiving `rsync`, `ci-deps.sh list`, `sync` and `prune`, `ci-job.sh`, `ci/<script>` |
+| `$CI_WORKSPACE`, `$CI_LOGS` | `$CI_WORKTREES`, `$CI_DEPS_DIR`, `$CI_TMPROOT`, `$CI_FLAKE` |
+
+The server reads artifacts and baselines as the job user too, and deletes job directories as it. A job can replace any file in its tree with a symlink at any moment, and a read as the server's user would follow it to the server's keys.
+
+`ci-as-job.sh` lists the variables that cross to the job user. Anything else a job needs, such as a tool path, comes from the job user's own `~/.config/simple-ci/env.sh`.
+
+Setting it up needs:
+
+- the user, with a home that holds the four directories above
+- `SERVER_USER ALL=(JOB_USER) NOPASSWD: ALL` in sudoers. `Defaults>JOB_USER !use_pty, !pam_session, !pam_setcred, !log_allowed` avoids a pty, a PAM session and a log line for each call
+- read access for the job user to this checkout and to `$CI_WORKSPACE`, and none to the server's home
+- `$CI_LOGS` closed to other users: a job's log is mode 666 so that a script can reopen `/dev/stderr`
+
+Jobs share the one job user and its home, so they are not isolated from each other.
+
+#### Secrets for one job
+
+Files in `$CI_SECRETS_DIR/<repo>.<script>/` (default `~/job-secrets` of the server's user) are copied to a mode 700 folder for that repo's `ci/<script>` only. The job finds the folder in `$CI_JOB_SECRETS`, and it is removed when the job ends. Another job that is running at the same time, or one that earlier left something in the shared home, could still read them.
+
 ### npm version
 
-`ci-run.sh` puts the CI user's `~/.local/bin` first on `PATH` and, if `npm -v` there is not 12.x, installs `npm@12` into `~/.local` under a lock (`~/.local-npm.lock`) before the job starts. Every job therefore runs npm 12 whatever the host's system npm is. npm 12 refuses git dependencies unless the repo's `.npmrc` sets `allow-git`, and skips install scripts not listed in `package.json`'s `allowScripts`.
+`ci-job.sh` puts the job user's `~/.local/bin` first on `PATH` and, if `npm -v` there is not 12.x, installs `npm@12` into `~/.local` under a lock (`~/.local-npm.lock`) before the job starts. Every job therefore runs npm 12 whatever the host's system npm is. npm 12 refuses git dependencies unless the repo's `.npmrc` sets `allow-git`, and skips install scripts not listed in `package.json`'s `allowScripts`.
 
 ### Job temp files
 
-`ci-run.sh` creates `$CI_TMPROOT/<id>` (default `/data/ci/tmp/<id>`, mode 700) and exports `TMPDIR`, `TMP` and `TEMP` to it, so a job's temp files do not land in the shared `/tmp`. A passing job's folder is removed when the job ends. A failed, timed-out or killed job's folder is kept for debugging, and its log ends with `kept temp files: <path>`.
+`ci-run.sh` creates `$CI_TMPROOT/<id>` (default `/data/ci/tmp/<id>`, mode 700) and points `TMPDIR`, `TMP` and `TEMP` at it, so a job's temp files do not land in the shared `/tmp`. A passing job's folder is removed when the job ends. A failed, timed-out or killed job's folder is kept for debugging, and its log ends with `kept temp files: <path>`.
 
-Once an hour the server removes entries in `$CI_TMPROOT` older than 24 hours, which covers kept folders and those of a runner that was killed. It also removes top-level `/tmp` entries owned by the server's user and untouched for 4 hours, except `storage-run-*`, `playwright*` and `tsx-*`. That catches tools that ignore `TMPDIR`. `$CI_TMPROOT` must exist and be writable by the server's user.
+Once an hour the server removes entries in `$CI_TMPROOT` older than 24 hours, which covers kept folders and those of a runner that was killed. It also removes top-level `/tmp` entries owned by the job user and untouched for 4 hours, except `storage-run-*`, `playwright*` and `tsx-*`. That catches tools that ignore `TMPDIR`. `$CI_TMPROOT` must be writable by the job user.
 
 ### Sibling dependencies
 
@@ -84,13 +111,13 @@ A repo that consumes another repo through `file:../dep` lists it in `CI_DEPS` in
 CI_DEPS="jbr-jazz nmea-widgets jazz-mock"
 ```
 
-Before running `ci/<script>`, `ci-run.sh` calls `ci-deps.sh sync`, which for each dependency:
+Before running `ci/<script>`, `ci-run.sh` calls `ci-deps.sh fetch`, which fetches each dependency's clone in `$CI_WORKSPACE` under `$CI_WORKSPACE/<dep>.cilock`, the lock `ci-rsync.sh` uses on the same clone. Then `ci-job.sh` calls `ci-deps.sh sync`, which for each dependency:
 
-1. Takes a per-dependency lock (`$CI_DEPS_DIR/<dep>.lock`), fetches the dependency's clone in `$CI_WORKSPACE`, and resolves `origin/HEAD` to a SHA. The fetch and worktree add also hold `$CI_WORKSPACE/<dep>.cilock`, the lock `ci-rsync.sh` uses on the same clone.
-2. Uses `$CI_DEPS_DIR/<dep>-<sha>` if it is complete. Otherwise it removes any partial directory, `git worktree add`s the SHA there, and runs the dependency's own executable `ci/build`. The directory is marked complete (`.ci-complete`) only after the build succeeds, then made read-only.
+1. Takes a per-dependency lock (`$CI_DEPS_DIR/<dep>.lock`) and resolves the clone's `origin/HEAD` to a SHA.
+2. Uses `$CI_DEPS_DIR/<dep>-<sha>` if it is complete. Otherwise it removes any partial directory, checks the SHA out there, and runs the dependency's own executable `ci/build`. The directory is marked complete (`.ci-complete`) only after the build succeeds, then made read-only.
 3. Symlinks `<jobdir>/<dep>` to the SHA directory and writes `dep:     <dep> <sha>` to the job log, next to the repo's own commit.
 
-Any failure (no clone, fetch, worktree add, missing `ci/build`, build) fails the job with an error naming the dependency and step. There is no fallback to an older SHA. `sync` also refuses a worktree that is not inside a job directory, since linking into the shared `$CI_WORKTREES` would defeat the per-job layout.
+Any failure (no clone, fetch, checkout, missing `ci/build`, build) fails the job with an error naming the dependency and step. There is no fallback to an older SHA. `sync` also refuses a worktree that is not inside a job directory, since linking into the shared `$CI_WORKTREES` would defeat the per-job layout.
 
 The dependency owns its build. For an npm dependency `ci/build` is:
 
@@ -158,8 +185,11 @@ npm run test:run
 | `tmp-sweep.tcl` | Age-based removal of job temp folders and old `/tmp` entries |
 | `test-tmpdir.sh` | Checks `ci-run.sh` creates, removes and keeps job temp folders |
 | `ci-run.sh` | Per-job runner spawned by the server; acquires flock, executes `ci/<script>`, writes final status |
-| `ci-rsync.sh` | Rsync server-side wrapper; creates worktree, writes queued status file, prints job ID |
-| `ci-deps.sh` | `sync` builds and links a job's `CI_DEPS` per SHA; `prune` removes unused SHA directories |
+| `ci-rsync.sh` | Rsync server-side wrapper; checks out the base, writes queued status file, prints job ID |
+| `ci-checkout.sh` | Checks out one commit of a clone into a directory with its own `.git` |
+| `ci-job.sh` | The part of a job that runs repo code: npm, dependencies, `ci/<script>` |
+| `ci-as-job.sh` | `as_job`: runs a command as `$CI_JOB_USER` |
+| `ci-deps.sh` | `fetch` updates the clones of a job's `CI_DEPS`; `sync` builds and links them per SHA; `prune` removes unused SHA directories |
 | `sci` | Client CLI: `push`, `wait`, `stat`, `kill`, `clean`, `artifact`, `baseline` subcommands |
 | `ci-setup.sh` | One-time build-host initialisation (directories) |
 | `wapp/` | Tcl web framework (git submodule → jbroll/wapp) |
@@ -228,7 +258,10 @@ Configuration is sourced as shell variables in order; first file found wins:
 | `CI_TMPROOT` | server, `ci-run.sh` | Root for per-job `TMPDIR` folders (default: `/data/ci/tmp`); must be identical for both |
 | `CI_DEPS` | `ci-deps.sh` | Space-separated sibling repos to build and link at `../<dep>`; set in the job repo's `ci/simple-ci.conf` |
 | `CI_DEPS_DIR` | `ci-deps.sh` | Root for per-SHA dependency builds; same filesystem as `CI_WORKTREES` (default: `$(dirname $CI_WORKTREES)/ci-deps`) |
-| `CI_JOB_TIMEOUT` | `ci-run.sh` | Max job runtime in seconds (default: 3600) |
+| `CI_JOB_USER` | server, `ci-run.sh`, `ci-rsync.sh` | User that runs jobs; unset means the server's own (see [Job user](#job-user)) |
+| `CI_JOB_WORKSPACE` | `ci-job.sh` | What job scripts see as `CI_WORKSPACE`, a place they can write (default: `CI_WORKSPACE`) |
+| `CI_SECRETS_DIR` | `ci-run.sh` | Files for single jobs, by `<repo>.<script>/` (default: `~/job-secrets`) |
+| `CI_JOB_TIMEOUT` | `ci-job.sh` | Max job runtime in seconds (default: 3600) |
 | `CI_FLAKE` | server | Directory holding cross-job state, including the e2e coverage baseline `GET /baseline/:repo` serves (default: `$HOME/ci-flake`) |
 | `CI_HOSTS` | `sci` (all) | Ordered array of hosts to try; first reachable wins (see below) |
 
@@ -361,8 +394,7 @@ Every `POST` must carry the header `X-CI-Client: 1`, otherwise the server answer
 
 ### Artifacts
 
-The server runs as the user that owns the job worktrees, so it is the only thing
-that needs to read them — a client never logs into the build host to collect
+Only the server reads job worktrees, as the job user — a client never logs into the build host to collect
 coverage or build output.
 
 `:path` is client input, so `/artifact` confines it to that one job's worktree:
@@ -428,7 +460,7 @@ cron {03:00} {
 
 | Variable | Default | Contents |
 |---|---|---|
-| `CI_WORKSPACE` | `~/ci-workspace/` | Cloned repos used as worktree bases |
+| `CI_WORKSPACE` | `~/ci-workspace/` | Cloned repos that job checkouts start from |
 | `CI_WORKTREES` | `~/ci-worktrees/` | Per-job directories `<repo>-<id>/`, each holding the worktree and dependency links (deleted on `sci clean` or kill) |
 | `CI_TMPROOT` | `/data/ci/tmp/` | Per-job `<id>/` temp folders (removed on pass, kept 24 hours otherwise) |
 | `CI_DEPS_DIR` | `$(dirname $CI_WORKTREES)/ci-deps/` | Read-only `<dep>-<sha>/` builds and `<dep>.lock` files |

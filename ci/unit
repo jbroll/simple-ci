@@ -60,6 +60,8 @@ file delete -force $tmp
 # ── tmp sweep ──
 source [file join [file dirname [file dirname [file normalize [info script]]]] tmp-sweep.tcl]
 
+proc job-remove {path} { file delete -force -- $path }
+
 set sw [file normalize [file join [file dirname [file normalize [info script]]] .. .test-sweep]]
 file delete -force $sw
 file mkdir [file join $sw jobs] [file join $sw tmp]
@@ -79,16 +81,20 @@ ok "job tmp: keeps an entry younger than 24 hours" {[file exists [file join $sw 
 foreach n {scripts-abc storage-run-985 playwright_chromiumdev_profile-x playwright-artifacts-y tsx-985 young-abc} {
     mk [file join $sw tmp $n] [expr {($n eq "young-abc" ? 3 : 5) * $H}]
 }
-sweep-host-tmp [file join $sw tmp] [expr {4 * $H}]
+sweep-host-tmp [file join $sw tmp] [expr {4 * $H}] $tcl_platform(user)
 ok "host tmp: removes an old entry the user owns" {![file exists [file join $sw tmp scripts-abc]]}
 ok "host tmp: keeps an entry younger than 4 hours" {[file exists [file join $sw tmp young-abc]]}
 foreach n {storage-run-985 playwright_chromiumdev_profile-x playwright-artifacts-y tsx-985} {
     ok "host tmp: skips $n" {[file exists [file join $sw tmp $n]]}
 }
 
+mk [file join $sw tmp not-mine] [expr {5 * $H}]
+sweep-host-tmp [file join $sw tmp] [expr {4 * $H}] nobody
+ok "host tmp: keeps an entry another user owns" {[file exists [file join $sw tmp not-mine]]}
+
 file link -symbolic [file join $sw tmp oldlink] [file join $sw jobs fresh]
 exec touch -h -d "@[expr {[clock seconds] - 5 * $H}]" [file join $sw tmp oldlink]
-sweep-host-tmp [file join $sw tmp] [expr {4 * $H}]
+sweep-host-tmp [file join $sw tmp] [expr {4 * $H}] $tcl_platform(user)
 ok "host tmp: removes a stale symlink without touching its target" \
     {![file exists [file join $sw tmp oldlink]] && [file exists [file join $sw jobs fresh f]]}
 

@@ -6,7 +6,8 @@ package require Tcl 8.6-
 # so Tcl defaults to iso8859-1 and wapp's utf-8 reply encoding doubles them.
 encoding system utf-8
 
-set script_dir [file dirname [file normalize [info script]]]
+# Physical path: the job user may not be able to follow a symlink to the scripts.
+set script_dir [file dirname [exec readlink -f [info script]]]
 
 source [file join $script_dir wapp wapp.tcl]
 source [file join $script_dir wapp wapp-routes.tcl]
@@ -28,6 +29,8 @@ set CI_WORKERS      [env-or CI_WORKERS 3]
 set CI_WORKTREES    [file normalize [env-or CI_WORKTREES /data/john/ci-worktrees]]
 # Per-job TMPDIRs; must match ci-run.sh.
 set CI_TMPROOT      [file normalize [env-or CI_TMPROOT /data/ci/tmp]]
+# User that runs jobs and owns their files; empty means the server's own user.
+set CI_JOB_USER     [env-or CI_JOB_USER ""]
 # Must match ci/e2e-map's CI_FLAKE_E2E_FULLRUN dirname, where the full-run e2e
 # coverage baseline is persisted between jobs.
 set CI_FLAKE        [file normalize [env-or CI_FLAKE [file join $::env(HOME) ci-flake]]]
@@ -122,6 +125,24 @@ proc read-file {path} {
     return $data
 }
 
+# Jobs own their worktrees, temp files and $CI_FLAKE, and can swap a path for a
+# symlink at any moment, so the server reads and deletes there as the job user.
+proc as-job {args} {
+    global CI_JOB_USER
+    if {$CI_JOB_USER eq ""} { return $args }
+    return [list sudo -n -H -u $CI_JOB_USER -- {*}$args]
+}
+
+proc job-remove {path} { exec {*}[as-job rm -rf -- $path] }
+
+proc read-job-file {path args} {
+    set fd [open |[as-job cat -- $path] r]
+    fconfigure $fd {*}$args
+    set data [read $fd]
+    close $fd
+    return $data
+}
+
 proc atomic-write {path data} {
     set tmp "${path}.tmp.[pid]"
     set fd [open $tmp w]
@@ -167,7 +188,7 @@ proc get-body {} {
 # ── Routes ────────────────────────────────────────────────────────────────────
 
 # POST /job              body: {"repo":"...","commit":"...","script":"..."}
-# POST /job/:id/kill    — SIGTERM the process group via PID stored in lock file
+# POST /job/:id/kill    — SIGTERM ci-run.sh via PID stored in lock file
 #
 # Both use POST to page "job", so wapp-route would collide if defined separately.
 # Dispatch on PATH_TAIL: empty → create, "<id>/kill" → kill.
@@ -246,8 +267,9 @@ wapp-route POST /job {
             json-err "409 Conflict" "could not read PID from lock file"
             return
         }
-        # Kill the entire process group (ci-run.sh was started with setsid, so PID == PGID)
-        catch {exec kill -TERM -- -$pid}
+        # Only ci-run.sh: it walks the job's process tree to find detached children,
+        # and signalling the whole group would break the tree first.
+        catch {exec kill -TERM $pid}
         set finished [clock format [clock seconds] -format %Y-%m-%dT%H:%M:%S -gmt 1]
         regsub {"status":"running"} $data "\"status\":\"killed\",\"finished\":\"$finished\"" data
         atomic-write $sf $data
@@ -313,16 +335,12 @@ wapp-route GET /artifact/id {
         return
     }
     set type [binary-mimetype $path]
-    if {$type eq ""} {
-        wapp-mimetype "text/plain; charset=utf-8"
-        wapp [read-file $path]
+    # wapp sends a non-text reply's bytes as they are.
+    if {[catch {read-job-file $path {*}[expr {$type eq "" ? "" : "-translation binary"}]} data]} {
+        json-err "404 Not Found" "cannot read: [join $PATH_TAIL /]"
         return
     }
-    # wapp sends a non-text reply's bytes as they are.
-    set fd [open $path rb]
-    set data [read $fd]
-    close $fd
-    wapp-mimetype $type
+    wapp-mimetype [expr {$type eq "" ? "text/plain; charset=utf-8" : $type}]
     wapp $data
 }
 
@@ -354,8 +372,14 @@ wapp-route GET /baseline/repo {
     }
     set sha [file join $CI_FLAKE "${repo}-e2e-fullrun.sha"]
     set tree ""
-    if {[file isfile $sha]} { set tree [string trim [read-file $sha]] }
-    json-ok "{\"repo\":\"[json-str $repo]\",\"tree\":\"[json-str $tree]\",\"lcov\":\"[json-str [read-file $lcov]]\"}"
+    if {[catch {
+        if {[file isfile $sha]} { set tree [string trim [read-job-file $sha]] }
+        set data [read-job-file $lcov]
+    }]} {
+        json-err "404 Not Found" "cannot read the e2e baseline for $repo"
+        return
+    }
+    json-ok "{\"repo\":\"[json-str $repo]\",\"tree\":\"[json-str $tree]\",\"lcov\":\"[json-str $data]\"}"
 }
 
 # GET /jobs  — all jobs, newest-file-first
@@ -579,18 +603,11 @@ proc job-dir? {dir} {
 }
 
 proc remove-job-worktree {data} {
-    global CI_WORKSPACE
     if {![regexp {"worktree":"([^"]+)"} $data -> worktree]} return
-    if {[file isdirectory $worktree]} {
-        if {[regexp {"repo":"([^"]+)"} $data -> repo]} {
-            catch {exec git -C [file join $CI_WORKSPACE $repo] worktree remove --force $worktree}
-        }
-        catch {file delete -force $worktree}
-    }
-    # Worktrees from before the nested layout sit directly in $CI_WORKTREES.
+    # A flat worktree, from before the nested layout, sits directly in $CI_WORKTREES.
     set jobdir [file dirname $worktree]
-    if {[job-dir? $jobdir] && [file isdirectory $jobdir]} {
-        catch {file delete -force $jobdir}
+    foreach dir [list $worktree [expr {[job-dir? $jobdir] ? $jobdir : ""}]] {
+        if {$dir ne "" && [file isdirectory $dir]} { catch {job-remove $dir} }
     }
 }
 
@@ -618,8 +635,10 @@ proc expire-old-jobs {} {
                     if {[file exists $lf]} {
                         set pid [string trim [read-file $lf]]
                         if {[regexp {^\d+$} $pid]} {
-                            catch {exec pkill -TERM -s $pid}
-                            catch {exec pkill -KILL -s $pid}
+                            foreach sig {TERM KILL} {
+                                catch {exec pkill -$sig -s $pid}
+                                catch {exec {*}[as-job pkill -$sig -s $pid]}
+                            }
                         }
                     }
                     remove-job-worktree $data
@@ -668,7 +687,7 @@ proc expire-old-jobs {} {
 # TTL because ci-rsync.sh creates the directory and then rsyncs for minutes
 # before writing the status file.
 proc sweep-orphan-worktrees {} {
-    global CI_WORKTREES CI_WORKSPACE CI_JOB_TTL CI_FAILED_WORKTREE_TTL
+    global CI_WORKTREES CI_JOB_TTL CI_FAILED_WORKTREE_TTL
     if {$CI_JOB_TTL <= 0} return
     set orphan_ttl [effective-ttl $CI_FAILED_WORKTREE_TTL]
     foreach dir [glob -nocomplain -type d -directory $CI_WORKTREES *] {
@@ -677,8 +696,8 @@ proc sweep-orphan-worktrees {} {
         if {[file exists [status-file $id]]} continue
         # rsync -a stamps the worktree root with the sender's mtime, often
         # hours old, so the dir can look ancient seconds after creation. The
-        # worktree's .git file is written by `git worktree add` and excluded
-        # from rsync, so it records creation; age by the newest. The job-dir
+        # worktree's .git is made by ci-checkout.sh and excluded from rsync,
+        # so it records creation; age by the newest. The job-dir
         # .git covers worktrees from before the nested layout.
         set born [file mtime $dir]
         foreach gitfile [list [file join $dir $repo .git] [file join $dir .git]] {
@@ -687,10 +706,7 @@ proc sweep-orphan-worktrees {} {
             }
         }
         if {[clock seconds] - $born < $orphan_ttl} continue
-        foreach wt [list [file join $dir $repo] $dir] {
-            catch {exec git -C [file join $CI_WORKSPACE $repo] worktree remove --force $wt}
-        }
-        if {[catch {file delete -force $dir} err]} {
+        if {[catch {job-remove $dir} err]} {
             puts stderr "sweep-orphan-worktrees: [file tail $dir]: $err"
         } else {
             puts stderr "sweep-orphan-worktrees: removed [file tail $dir]"
@@ -698,9 +714,8 @@ proc sweep-orphan-worktrees {} {
     }
 }
 
-# Clear stale git worktree admin entries (.git/worktrees/<name>) left behind
-# when a worktree dir was removed without `git worktree prune` — these otherwise
-# accumulate in `git worktree list` indefinitely.
+# Clear the git worktree admin entries (.git/worktrees/<name>) that job trees
+# had before they became checkouts of their own.
 proc prune-worktrees {} {
     global CI_WORKSPACE
     foreach repo [glob -nocomplain -type d -directory $CI_WORKSPACE *] {
@@ -714,7 +729,7 @@ proc prune-worktrees {} {
 # so a slow removal never stalls the loop.
 proc prune-deps {} {
     global script_dir
-    catch {exec [file join $script_dir ci-deps.sh] prune >@stderr 2>@stderr &}
+    catch {exec {*}[as-job [file join $script_dir ci-deps.sh] prune] >@stderr 2>@stderr &}
 }
 
 # Fire $CI_IDLE_HOOK (a shell command) once each time the queue drains from
@@ -745,9 +760,9 @@ proc check-idle-hook {} {
 # Hourly: job tmp folders older than 24 h, then the shared /tmp backstop at 4 h
 # (the build host caps jobs at 2 h).
 proc sweep-tmp {} {
-    global CI_TMPROOT
+    global CI_TMPROOT CI_JOB_USER
     sweep-job-tmp $CI_TMPROOT 86400
-    sweep-host-tmp /tmp 14400
+    sweep-host-tmp /tmp 14400 [expr {$CI_JOB_USER eq "" ? $::tcl_platform(user) : $CI_JOB_USER}]
 }
 
 proc maintenance {} {
@@ -777,7 +792,7 @@ proc maintenance {} {
 
 # Queue a CI job from the scheduler: resolve origin/HEAD to a commit and write a
 # queued status file WITHOUT a worktree field, so ci-run.sh fetches origin and
-# `git worktree add`s the commit itself (builds from committed main, no rsync).
+# checks the commit out itself (builds from committed main, no rsync).
 # Optional tag follows the POST /job rules (^[a-zA-Z0-9._-]{1,64}$) and is
 # resolvable via resolve-job-id while unique — a static tag on a recurring
 # schedule goes ambiguous once two runs coexist (status history lives

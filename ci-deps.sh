@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # ci-deps.sh — build a job's sibling dependencies at origin/HEAD, one read-only
 # directory per SHA, and link them next to the job's worktree.
-# Usage: ci-deps.sh sync WORKTREE   (ci-run.sh, before the job script)
-#        ci-deps.sh prune           (ci-server.tcl maintenance)
+# Usage: ci-deps.sh fetch WORKTREE  (ci-run.sh, as the server's user: update the clones)
+#        ci-deps.sh list WORKTREE   (as the job user: print the worktree's CI_DEPS)
+#        ci-deps.sh sync WORKTREE   (ci-job.sh, as the job user: build and link)
+#        ci-deps.sh prune           (ci-server.tcl maintenance, as the job user)
 set -euo pipefail
 
 # shellcheck source=/dev/null
@@ -11,6 +13,11 @@ set -euo pipefail
 CI_WORKSPACE="${CI_WORKSPACE:-$HOME/ci-workspace}"
 CI_WORKTREES="${CI_WORKTREES:-/data/john/ci-worktrees}"
 CI_DEPS_DIR="${CI_DEPS_DIR:-$(dirname "$CI_WORKTREES")/ci-deps}"
+
+# Physical path: the job user may not be able to follow a symlink to the scripts.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=ci-as-job.sh
+. "$SCRIPT_DIR/ci-as-job.sh"
 
 # Tool caches are the only expected in-place writers inside node_modules, and a
 # write to a hardlinked file would change every SHA that shares it.
@@ -24,7 +31,7 @@ is_sha_dir() {   # dep path
 
 is_complete() { [[ -e "$1/.ci-complete" ]]; }
 
-# Same lock ci-rsync.sh holds around its fetch + worktree add on the clone.
+# Same lock ci-rsync.sh holds around its fetch on the clone.
 repo_locked() {   # dep cmd...
     local dep=$1; shift
     (
@@ -33,12 +40,11 @@ repo_locked() {   # dep cmd...
     ) 7>"$CI_WORKSPACE/$dep.cilock"
 }
 
-remove_sha_dir() {   # dep dir
+remove_sha_dir() {   # dir
     # Unlinking needs only writable directories. The files may be hardlinked into
     # a newer SHA dir, so chmod on them would unlock it.
-    find "$2" -type d -exec chmod u+w {} + 2>/dev/null || true
-    repo_locked "$1" git -C "$CI_WORKSPACE/$1" worktree remove --force "$2" 2>/dev/null || true
-    rm -rf "$2"
+    find "$1" -type d -exec chmod u+w {} + 2>/dev/null || true
+    rm -rf "$1"
 }
 
 newest_complete() {   # dep
@@ -84,21 +90,19 @@ reuse_node_modules() {   # dep prev dir
 
 sync_locked() {   # dep jobdir
     local dep=$1 jobdir=$2 sha dir prev
-    repo_locked "$dep" git -C "$CI_WORKSPACE/$dep" fetch --quiet origin \
-        || die "$dep: git fetch failed in $CI_WORKSPACE/$dep"
-    sha=$(git -C "$CI_WORKSPACE/$dep" rev-parse origin/HEAD) \
+    sha=$(git -c safe.directory='*' -C "$CI_WORKSPACE/$dep" rev-parse origin/HEAD) \
         || die "$dep: cannot resolve origin/HEAD in $CI_WORKSPACE/$dep"
     dir="$CI_DEPS_DIR/$dep-$sha"
 
     if [[ -e "$dir" ]] && ! is_complete "$dir"; then
         echo "ci-deps: $dep: removing incomplete $(basename "$dir")"
-        remove_sha_dir "$dep" "$dir"
+        remove_sha_dir "$dir"
     fi
     if [[ ! -e "$dir" ]]; then
         echo "ci-deps: $dep: building $sha"
         prev=$(newest_complete "$dep")
-        repo_locked "$dep" git -C "$CI_WORKSPACE/$dep" worktree add --quiet --detach "$dir" "$sha" \
-            || die "$dep: git worktree add failed for $sha"
+        "$SCRIPT_DIR/ci-checkout.sh" "$CI_WORKSPACE/$dep" "$sha" "$dir" >/dev/null \
+            || die "$dep: checkout failed for $sha"
         [[ -x "$dir/ci/build" ]] || die "$dep: $sha has no executable ci/build"
         reuse_node_modules "$dep" "$prev" "$dir"
         (cd "$dir" && ./ci/build) || die "$dep: ci/build failed at $sha"
@@ -116,12 +120,32 @@ sync_locked() {   # dep jobdir
     printf 'dep:     %s %s\n' "$dep" "$sha"
 }
 
-cmd_sync() {
-    local worktree=${1:?ci-deps: sync WORKTREE} jobdir conf deps dep
-    conf="$worktree/ci/simple-ci.conf"
+# Sourcing the conf runs repo code, so only the job user does it.
+cmd_list() {
+    local conf="${1:?ci-deps: list WORKTREE}/ci/simple-ci.conf"
     [[ -f "$conf" ]] || return 0
     # shellcheck source=/dev/null
-    deps=$(set +eu; . "$conf" >/dev/null 2>&1; printf '%s' "${CI_DEPS:-}")
+    (set +eu; . "$conf" >/dev/null 2>&1; printf '%s' "${CI_DEPS:-}")
+}
+
+check_dep() {   # dep
+    [[ "$1" =~ ^[a-zA-Z0-9_-]+$ ]] || die "invalid dependency name: $1"
+    [[ -d "$CI_WORKSPACE/$1/.git" ]] || die "$1: no clone at $CI_WORKSPACE/$1"
+}
+
+cmd_fetch() {
+    local deps dep
+    deps=$(as_job "$SCRIPT_DIR/ci-deps.sh" list "${1:?ci-deps: fetch WORKTREE}")
+    for dep in $deps; do
+        check_dep "$dep"
+        repo_locked "$dep" git -C "$CI_WORKSPACE/$dep" fetch --quiet origin \
+            || die "$dep: git fetch failed in $CI_WORKSPACE/$dep"
+    done
+}
+
+cmd_sync() {
+    local worktree=${1:?ci-deps: sync WORKTREE} jobdir deps dep
+    deps=$(cmd_list "$worktree")
     [[ -n "$deps" ]] || return 0
 
     jobdir=$(dirname "$worktree")
@@ -129,8 +153,7 @@ cmd_sync() {
         || die "$worktree is not inside a job dir; dependencies need the nested layout"
     mkdir -p "$CI_DEPS_DIR"
     for dep in $deps; do
-        [[ "$dep" =~ ^[a-zA-Z0-9_-]+$ ]] || die "invalid dependency name: $dep"
-        [[ -d "$CI_WORKSPACE/$dep/.git" ]] || die "$dep: no clone at $CI_WORKSPACE/$dep"
+        check_dep "$dep"
         (
             flock -w 1800 6 || die "$dep: timed out on $CI_DEPS_DIR/$dep.lock"
             sync_locked "$dep" "$jobdir"
@@ -149,7 +172,7 @@ prune_locked() {   # dep
         is_sha_dir "$dep" "$d" || continue
         [[ "$d" == "$keep" || -n "${used[$(readlink -f "$d")]:-}" ]] && continue
         echo "ci-deps: pruned $(basename "$d")"
-        remove_sha_dir "$dep" "$d"
+        remove_sha_dir "$d"
     done
 }
 
@@ -170,7 +193,9 @@ cmd_prune() {
 }
 
 case "${1:-}" in
+    fetch) shift; cmd_fetch "$@" ;;
+    list)  shift; cmd_list "$@" ;;
     sync)  shift; cmd_sync "$@" ;;
     prune) cmd_prune ;;
-    *)     echo "Usage: ci-deps.sh sync WORKTREE | prune" >&2; exit 2 ;;
+    *)     echo "Usage: ci-deps.sh fetch|list|sync WORKTREE | prune" >&2; exit 2 ;;
 esac

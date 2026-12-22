@@ -7,13 +7,14 @@
 #     . buildhost:REPO[/SUBDIR]/SCRIPT
 #
 # Parses repo, optional subdir, and script from the destination path.
-# Creates a git worktree at origin/HEAD, replaces destination with it,
-# runs the real rsync, then queues the job by writing a .status file.
+# Checks out origin/HEAD, replaces destination with the checkout, runs the real
+# rsync, then queues the job by writing a .status file. The checkout and the
+# rsync run as $CI_JOB_USER when it is set, so the job owns its tree.
 # Prints the job ID to stderr (visible to the rsync client).
 #
 # WHAT GETS TESTED — base + overlay (read this before assuming "it tests the
 # pushed commit"):
-#   1. BASE: `git fetch origin` then `git worktree add <worktree> origin/HEAD`.
+#   1. BASE: `git fetch origin` then `ci-checkout.sh <clone> origin/HEAD <worktree>`.
 #      origin/HEAD is the last commit pushed to the upstream remote. This is
 #      ONLY a starting point — NOT what gets tested as-is.
 #   2. OVERLAY: the client's `sci push` rsyncs the developer's ENTIRE local
@@ -33,7 +34,7 @@
 #   overlay despite the .gitignore filter. They do NOT restrict the overlay to
 #   those paths — without a trailing `--exclude='*'`, everything non-ignored
 #   still syncs.
-#   COMMON MISCONCEPTION: "the printed 'Preparing worktree (detached HEAD <sha>)'
+#   COMMON MISCONCEPTION: "the printed 'checked out <sha>'
 #   means CI tests <sha>." It does not — <sha> is just the BASE; your local tree
 #   is layered on top. To test ONLY a committed/pushed commit with no local
 #   overlay, use the HTTP path (POST /job with repo+commit+script) instead.
@@ -46,6 +47,11 @@ set -euo pipefail
 CI_WORKSPACE="${CI_WORKSPACE:-$HOME/ci-workspace}"
 CI_WORKTREES="${CI_WORKTREES:-/data/john/ci-worktrees}"
 CI_LOGS="${CI_LOGS:-$HOME/ci-logs}"
+
+# Physical path: the job user may not be able to follow a symlink to the scripts.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=ci-as-job.sh
+. "$SCRIPT_DIR/ci-as-job.sh"
 
 mkdir -p "$CI_LOGS"
 
@@ -144,10 +150,8 @@ exec 1>&2
 
 echo "ci-job: $ID  ($repo${subdir:+/$subdir} → ci/$script${selector:+ :$selector}${TAG:+ #$TAG})"
 
-# Serialize fetch + worktree-add across concurrent pushers for this repo.
-# Concurrent git-fetch / worktree-add on one base repo race on refs and the
-# .git/worktrees lock. The slow rsync below is per-worktree, so it stays
-# outside this lock. flock auto-releases if the process dies.
+# Serialize the fetch across concurrent pushers for this repo: two fetches on one
+# base repo race on refs. flock auto-releases if the process dies.
 exec 8>"$CI_WORKSPACE/$repo.cilock"
 if ! flock -w 120 8; then
     echo "ci-rsync: timed out acquiring base-repo lock for $repo" >&2
@@ -155,8 +159,6 @@ if ! flock -w 120 8; then
 fi
 git -C "$CI_WORKSPACE/$repo" fetch --quiet origin
 BASE=$(git -C "$CI_WORKSPACE/$repo" rev-parse origin/HEAD)
-mkdir -p "$JOBDIR"
-git -C "$CI_WORKSPACE/$repo" worktree add "$WORKTREE" "$BASE"
 flock -u 8
 exec 8>&-
 
@@ -170,29 +172,38 @@ SELECTOR_JSON="${selector:+,\"selector\":\"$selector\"}"
 TAG_JSON="${TAG:+,\"tag\":\"$TAG\"}"
 printf '%s' "{\"id\":\"$ID\",\"status\":\"rsyncing\",\"repo\":\"$repo\",\"commit\":\"$BASE\",\"script\":\"$script\"${SUBDIR_JSON}${SELECTOR_JSON}${TAG_JSON},\"worktree\":\"$WORKTREE\"}" > "$CI_LOGS/$ID.status"
 
+discard_job() {
+    as_job rm -rf "$JOBDIR"
+    rm -f "$CI_LOGS/$ID.status"
+}
+
+as_job mkdir -p "$JOBDIR"
+if ! as_job "$SCRIPT_DIR/ci-checkout.sh" "$CI_WORKSPACE/$repo" "$BASE" "$WORKTREE"; then
+    discard_job
+    exit 1
+fi
+
 # ── Run real rsync into the worktree ─────────────────────────────────────────
 args[last]="$WORKTREE/"
 
 exec 1>&3  # restore real stdout for rsync protocol
 exec 3>&-
 RSYNC_EXIT=0
-rsync "${args[@]}" || RSYNC_EXIT=$?
+as_job rsync "${args[@]}" || RSYNC_EXIT=$?
 exec 3>&1; exec 1>&2  # back to stderr-only for cleanup
 
 if [[ $RSYNC_EXIT -ne 0 ]]; then
-    git -C "$CI_WORKSPACE/$repo" worktree remove --force "$WORKTREE" 2>/dev/null || true
-    rm -rf "$JOBDIR"
-    rm -f "$CI_LOGS/$ID.status"
+    discard_job
     exit $RSYNC_EXIT
 fi
 
 # ── Post-rsync integrity guard ────────────────────────────────────────────────
-# The worktree is `git worktree add <origin/HEAD>` + this rsync overlay. When
+# The worktree is a checkout of origin/HEAD + this rsync overlay. When
 # origin/HEAD is stale relative to the pushed tree, the requested entrypoint may
 # exist ONLY because the overlay delivered it. Verify it is present + executable
 # BEFORE queueing, so an incomplete/missing overlay fails LOUD here — at push
 # time, with diagnostics — instead of as a confusing "not found or not
-# executable" mid-run on a consumed job slot. ci-run.sh invokes
+# executable" mid-run on a consumed job slot. ci-job.sh invokes
 # "$WORKTREE/ci/$script", so check exactly that path. Happy-path no-op.
 if [[ ! -x "$WORKTREE/ci/$script" ]]; then
     echo "ci-rsync: ENTRYPOINT MISSING after rsync: ci/$script" >&2
@@ -200,9 +211,7 @@ if [[ ! -x "$WORKTREE/ci/$script" ]]; then
     echo "ci-rsync:   keep origin/HEAD current so the worktree base already contains it." >&2
     echo "ci-rsync:   worktree ci/ listing:" >&2
     ls -la "$WORKTREE/ci" >&2 2>/dev/null || echo "ci-rsync:   (no ci/ directory in worktree)" >&2
-    git -C "$CI_WORKSPACE/$repo" worktree remove --force "$WORKTREE" 2>/dev/null || true
-    rm -rf "$JOBDIR"
-    rm -f "$CI_LOGS/$ID.status"
+    discard_job
     exit 1
 fi
 

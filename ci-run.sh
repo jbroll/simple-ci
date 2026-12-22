@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # ci-run.sh — execute a single CI job; spawned by ci-server.tcl
 # Usage: ci-run.sh <JOB-ID>
+#
+# Runs as the server's user and keeps the lock, status and log. Everything that
+# executes repo code or touches the job's files goes through as_job.
 set -euo pipefail
 
 ID="${1:?ci-run: job ID required}"
@@ -8,18 +11,16 @@ ID="${1:?ci-run: job ID required}"
 # shellcheck source=/dev/null
 [ -f "${HOME}/.config/simple-ci/env.sh" ] && . "${HOME}/.config/simple-ci/env.sh"
 
-# The host's system npm is older than the repos need, so jobs use npm 12 from the CI user's ~/.local.
-# The lock keeps concurrent jobs from installing it over each other.
-export PATH="$HOME/.local/bin:$PATH"
-case "$(npm -v 2>/dev/null)" in
-    12.*) ;;
-    *) flock "$HOME/.local-npm.lock" npm install -g --prefix "$HOME/.local" npm@12 >&2; hash -r ;;
-esac
+# Physical path: the job user may not be able to follow a symlink to the scripts.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=ci-as-job.sh
+. "$SCRIPT_DIR/ci-as-job.sh"
 
 CI_LOGS="${CI_LOGS:-$HOME/ci-logs}"
 CI_WORKSPACE="${CI_WORKSPACE:-$HOME/ci-workspace}"
 CI_WORKTREES="${CI_WORKTREES:-/data/john/ci-worktrees}"
 CI_TMPROOT="${CI_TMPROOT:-/data/ci/tmp}"
+CI_SECRETS_DIR="${CI_SECRETS_DIR:-$HOME/job-secrets}"
 
 STATUSFILE="$CI_LOGS/$ID.status"
 LOGFILE="$CI_LOGS/$ID.log"
@@ -49,7 +50,6 @@ log "$REPO @ ${COMMIT:0:8} — ci/$SCRIPT${SUBDIR:+ (in $SUBDIR)}${SELECTOR:+ :$
 # The job dir is the worktree's private parent (see ci-rsync.sh).
 JOBDIR="$CI_WORKTREES/$REPO-$ID"
 WORKTREE="${PREBUILT:-$JOBDIR/$REPO}"
-RUNDIR="${WORKTREE}${SUBDIR:+/$SUBDIR}"
 EXIT_CODE=0
 JOBTMP="$CI_TMPROOT/$ID"
 
@@ -72,6 +72,13 @@ _descendants() {
         printf '%s ' "$p"
     done
 }
+# A user can only signal its own processes, and the job's belong to the job user.
+signal_all() {   # SIGNAL PID...
+    local sig=$1; shift
+    [[ $# -gt 0 ]] || return 0
+    kill "-$sig" "$@" 2>/dev/null || true
+    [[ -z "${CI_JOB_USER:-}" ]] || as_job kill "-$sig" "$@" 2>/dev/null || true
+}
 _cleanup_done=0
 do-cleanup() {
     [[ $_cleanup_done -eq 1 ]] && return
@@ -82,26 +89,24 @@ do-cleanup() {
     tree=( $(_descendants $$) )
     # Graceful first — the whole descendant tree (detached sessions) plus the
     # session group (setpgid groups) — then force-kill any survivors.
-    [[ ${#tree[@]} -gt 0 ]] && kill -TERM "${tree[@]}" 2>/dev/null || true
+    signal_all TERM "${tree[@]}"
     pkill -s $$ -TERM 2>/dev/null || true
+    [[ -z "${CI_JOB_USER:-}" ]] || as_job pkill -s $$ -TERM 2>/dev/null || true
     sleep 1
-    [[ ${#tree[@]} -gt 0 ]] && kill -KILL "${tree[@]}" 2>/dev/null || true
-    for pid in $(pgrep -s $$ 2>/dev/null); do
-        [ "$pid" != "$$" ] && kill -KILL "$pid" 2>/dev/null || true
-    done
+    # shellcheck disable=SC2046  # intentional: split the PID list
+    signal_all KILL "${tree[@]}" $(pgrep -s $$ 2>/dev/null | grep -vx "$$")
 }
 
-# SIGTERM trap: fired when the kill endpoint signals our process group.
-# Bash defers the signal until the foreground subshell exits, so REPO,
-# WORKTREE, and LOCKFILE are guaranteed set by the time this runs.
+# SIGTERM trap: fired when the kill endpoint signals this process. The job
+# runs in the background under `wait`, so the trap runs at once.
 on-term() {
     do-cleanup
     { echo ""; echo "=== killed | $(date -u +%Y-%m-%dT%H:%M:%S) ==="; } >> "$LOGFILE" 2>/dev/null || true
-    [[ -n "${WORKTREE:-}" ]] && \
-        git -C "$CI_WORKSPACE/$REPO" worktree remove --force "$WORKTREE" 2>/dev/null || true
     # A prebuilt worktree from before the nested layout has $CI_WORKTREES as
     # its parent, so remove the parent only when it is this job's own dir.
-    [[ "$(dirname "$WORKTREE")" == "$JOBDIR" ]] && rm -rf "$JOBDIR"
+    if [[ "$(dirname "$WORKTREE")" == "$JOBDIR" ]]; then as_job rm -rf "$JOBDIR" || true
+    else as_job rm -rf "$WORKTREE" || true; fi
+    as_job rm -rf "$JOBTMP/secrets" || true
     echo "kept temp files: $JOBTMP" >> "$LOGFILE" 2>/dev/null || true
     exec 9>&- 2>/dev/null || true
     rm -f "${LOCKFILE:-}"
@@ -116,13 +121,18 @@ printf '%s' "$$" >&9
 
 # Job temp files live here, not in the shared /tmp; the server sweeps what a
 # failed or killed job leaves behind.
-mkdir -p "$CI_TMPROOT"
-# shellcheck disable=SC2174  # the parent already exists; -p is for a reused job id
-mkdir -p -m 700 "$JOBTMP"
-export TMPDIR="$JOBTMP" TMP="$JOBTMP" TEMP="$JOBTMP"
+as_job mkdir -p "$CI_TMPROOT"
+as_job mkdir -p -m 700 "$JOBTMP"
 
+: > "$LOGFILE"
+# A script that writes to /dev/stdout or /dev/stderr reopens this file as the job
+# user. The mode of $CI_LOGS is what keeps other users out.
+[[ -z "${CI_JOB_USER:-}" ]] || chmod 666 "$LOGFILE"
+
+# fd 9 stays with this shell: a process the job leaves behind must not hold the lock.
 (
-    set -e
+    exec 9>&-
+    export TMPDIR="$JOBTMP" TMP="$JOBTMP" TEMP="$JOBTMP"
     echo "=== simple-ci job $ID ==="
     echo "repo:    $REPO"
     echo "commit:  $COMMIT  (base for rsync pushes; tested tree includes the local overlay)"
@@ -134,34 +144,35 @@ export TMPDIR="$JOBTMP" TMP="$JOBTMP" TEMP="$JOBTMP"
     echo ""
 
     if [[ -z "$PREBUILT" ]]; then
-        git -C "$CI_WORKSPACE/$REPO" fetch --quiet origin
-        mkdir -p "$JOBDIR"
-        git -C "$CI_WORKSPACE/$REPO" worktree add "$WORKTREE" "$COMMIT"
+        git -C "$CI_WORKSPACE/$REPO" fetch --quiet origin ||
+            echo "ci-run: fetch failed; using the commits the clone already has"
         # Record worktree path so DELETE /job/:id can clean it up via sci clean
         jq -c --arg w "$WORKTREE" '. + {"worktree":$w}' \
             "$STATUSFILE" > "$STATUSFILE.tmp.$$" && mv "$STATUSFILE.tmp.$$" "$STATUSFILE"
+        as_job mkdir -p "$JOBDIR"
+        as_job "$SCRIPT_DIR/ci-checkout.sh" "$CI_WORKSPACE/$REPO" "$COMMIT" "$WORKTREE"
     fi
 
-    RUN_SCRIPT="$WORKTREE/ci/$SCRIPT"
-    if [[ ! -x "$RUN_SCRIPT" ]]; then
-        echo "ci-run: $RUN_SCRIPT not found or not executable" >&2
-        exit 1
+    if [[ -d "$CI_SECRETS_DIR/$REPO.$SCRIPT" ]]; then
+        as_job mkdir -p -m 700 "$JOBTMP/secrets"
+        tar -C "$CI_SECRETS_DIR/$REPO.$SCRIPT" -cf - . |
+            as_job tar -C "$JOBTMP/secrets" --no-same-owner -xf -
+        export CI_JOB_SECRETS="$JOBTMP/secrets"
     fi
 
-    # set -e is off inside this subshell (its status is tested by ||), so exit explicitly.
-    "$(dirname "${BASH_SOURCE[0]}")/ci-deps.sh" sync "$WORKTREE" || exit $?
-
-    cd "$RUNDIR" && timeout --kill-after=10 "${CI_JOB_TIMEOUT:-3600}" "$RUN_SCRIPT"
-
-) > "$LOGFILE" 2>&1 || EXIT_CODE=$?
+    "$SCRIPT_DIR/ci-deps.sh" fetch "$WORKTREE"
+    as_job "$SCRIPT_DIR/ci-job.sh" "$WORKTREE" "$SCRIPT" "$SUBDIR"
+) >> "$LOGFILE" 2>&1 &
+wait $! || EXIT_CODE=$?
 
 # Kill any orphaned descendants in our session that the run script
 # may have spawned in a new process group via setpgid.
 do-cleanup
 
 if [[ $EXIT_CODE -eq 0 ]]; then
-    rm -rf -- "$JOBTMP"
+    as_job rm -rf -- "$JOBTMP"
 else
+    as_job rm -rf -- "$JOBTMP/secrets"
     echo "kept temp files: $JOBTMP" >> "$LOGFILE"
 fi
 

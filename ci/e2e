@@ -110,6 +110,16 @@ if [[ -n "$id" ]] && grep -q 'echo NO' "$CI_WORKTREES/demo-$id/demo/ci/ok"; then
     ok "push sends an edit with an unchanged size and mtime"
 else no "push sends an edit with an unchanged size and mtime" "id=$id $(cat "$WORK/push.log")"; fi
 
+# The server's user must be able to enter a checkout pushed from a mktemp directory.
+PRIVATE_SRC=$(mktemp -d "$WORK/private.XXXX")
+cp -a "$PUSH_SRC/." "$PRIVATE_SRC/"; chmod 700 "$PRIVATE_SRC"
+id=$(cd "$PRIVATE_SRC" && env HOME="$WORK" XDG_CACHE_HOME="$WORK/cache" CI_CONF="$WORK/push.conf" \
+    CI_RSYNC_ARGS='' RSYNC_RSH="$WORK/local-rsh" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory \
+    GIT_CONFIG_VALUE_0='*' "$REPO/sci" push demo/ok 2>"$WORK/push.log") || true
+mode=$(stat -c %a "$CI_WORKTREES/demo-$id/demo" 2>&1) || true
+if [[ -n "$id" && "$mode" == 755 ]]; then ok "push from a private directory gives an open checkout"
+else no "push from a private directory gives an open checkout" "id=$id mode=$mode $(cat "$WORK/push.log")"; fi
+
 # A job can commit in its checkout without changing the clone the server fetches into.
 (
     cd "$PUSH_SRC"

@@ -95,7 +95,7 @@ Files in `$CI_SECRETS_DIR/<repo>.<script>/` (default `~/job-secrets` of the serv
 
 ### npm version
 
-`ci-job.sh` puts the job user's `~/.local/bin` first on `PATH` and, if `npm -v` there is not 12.x, installs `npm@12` into `~/.local` under a lock (`~/.local-npm.lock`) before the job starts. Every job therefore runs npm 12 whatever the host's system npm is. npm 12 refuses git dependencies unless the repo's `.npmrc` sets `allow-git`, and skips install scripts not listed in `package.json`'s `allowScripts`.
+`ci-job.sh` puts the job user's `~/.local/bin` first on `PATH` and, if `npm -v` there is not 12.x, installs `npm@12` into `~/.local` under a lock (`~/.local-npm.lock`) before the job starts. Every job therefore runs npm 12 whatever the host's system npm is. npm 12 refuses git dependencies unless the repo's `.npmrc` sets `allow-git`, and skips install scripts not listed in `package.json`'s `allowScripts`. `ci-job.sh` also sets `PLAYWRIGHT_SKIP_BROWSER_GC=1`, so one repo's `playwright install` does not delete another repo's browser from the shared `~/.cache/ms-playwright`; old versions stay there until someone deletes them.
 
 ### Job temp files
 

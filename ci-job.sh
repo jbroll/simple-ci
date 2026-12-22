@@ -19,6 +19,10 @@ case "$(npm -v 2>/dev/null)" in
     *) flock "$HOME/.local-npm.lock" npm install -g --prefix "$HOME/.local" npm@12 >&2; hash -r ;;
 esac
 
+# Repos share one browser cache, and installing one Playwright version deletes
+# the versions it thinks are unused, including those another repo needs.
+export PLAYWRIGHT_SKIP_BROWSER_GC=1
+
 RUN_SCRIPT="$WORKTREE/ci/$SCRIPT"
 if [[ ! -x "$RUN_SCRIPT" ]]; then
     echo "ci-run: $RUN_SCRIPT not found or not executable" >&2

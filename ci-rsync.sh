@@ -197,6 +197,10 @@ if [[ $RSYNC_EXIT -ne 0 ]]; then
     exit $RSYNC_EXIT
 fi
 
+# rsync -a gives the root the sender's mode, which is 700 for a mktemp directory,
+# and the server's user has to look inside.
+as_job chmod 755 "$WORKTREE"
+
 # ── Post-rsync integrity guard ────────────────────────────────────────────────
 # The worktree is a checkout of origin/HEAD + this rsync overlay. When
 # origin/HEAD is stale relative to the pushed tree, the requested entrypoint may

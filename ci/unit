@@ -184,6 +184,24 @@ ok "cap: 0 disables the cap" {[file exists $w]}
 
 file delete -force $caproot
 
+# ── status files by age ──
+source [file join [file dirname [file dirname [file normalize [info script]]]] status-files.tcl]
+
+set sf [file normalize [file join [file dirname [file normalize [info script]]] .. .test-status-files]]
+file delete -force $sf
+file mkdir $sf
+foreach {name age} {new 10 old 30 mid 20} {
+    set path [file join $sf $name.status]
+    close [open $path w]
+    file mtime $path [expr {[clock seconds] - $age}]
+}
+# A dangling link is listed but cannot be read, as a file removed after the listing.
+exec ln -s nowhere [file join $sf gone.status]
+ok "status files: oldest first, without one that went away" \
+    {[lmap f [status-files $sf] {file rootname [file tail $f]}] eq {old mid new}}
+ok "status files: none in an empty directory" {[status-files [file join $sf nothing]] eq {}}
+file delete -force $sf
+
 puts ""
 puts "$pass passed, $fail failed"
 exit [expr {$fail == 0 ? 0 : 1}]

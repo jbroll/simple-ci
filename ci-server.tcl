@@ -14,6 +14,7 @@ source [file join $script_dir wapp wapp-routes.tcl]
 source [file join $script_dir artifact-path.tcl]
 source [file join $script_dir tmp-sweep.tcl]
 source [file join $script_dir worktree-cap.tcl]
+source [file join $script_dir status-files.tcl]
 
 # ── Configuration ─────────────────────────────────────────────────────────────
 proc env-or {var default} {
@@ -391,10 +392,7 @@ wapp-route GET /baseline/repo {
 # GET /jobs  — all jobs, newest-file-first
 wapp-route GET /jobs {
     global CI_LOGS
-    set files [glob -nocomplain -directory $CI_LOGS *.status]
-    set files [lsort -decreasing -command {apply {{a b} {
-        expr {[file mtime $a] - [file mtime $b]}
-    }}} $files]
+    set files [lreverse [status-files $CI_LOGS]]
     set items {}
     foreach f $files {
         catch { lappend items [read-file $f] }
@@ -513,13 +511,13 @@ proc kick-dispatch {} {
 proc dispatch-jobs {} {
     global CI_LOGS CI_WORKERS script_dir dispatch_after
     after cancel $dispatch_after
+    # First, so that an error below costs one pass and not the loop.
+    set dispatch_after [after 500 dispatch-jobs]
     # Single pass: count running and collect queued jobs (oldest first).
     # Also collect slots claimed by running jobs so we can hand a unique slot
     # index to each newly-dispatched job (CI_SLOT_INDEX env var). Consumers
     # use the slot to bind to per-job ports etc. without colliding.
-    set files [lsort -command {apply {{a b} {
-        expr {[file mtime $a] - [file mtime $b]}
-    }}} [glob -nocomplain -directory $CI_LOGS *.status]]
+    set files [status-files $CI_LOGS]
 
     set running 0
     set used_slots {}
@@ -553,8 +551,6 @@ proc dispatch-jobs {} {
         exec env CI_SLOT_INDEX=$slot setsid [file join $script_dir ci-run.sh] $id &
         incr running
     }
-
-    set dispatch_after [after 500 dispatch-jobs]
 }
 
 # ── Zombie / expiry maintenance (runs independently of dispatch) ───────────────
@@ -773,6 +769,7 @@ proc sweep-tmp {} {
 
 proc maintenance {} {
     global maintenance_ticks
+    after 10000 maintenance
     expire-old-jobs
     enforce-worktree-cap
     check-idle-hook
@@ -780,7 +777,6 @@ proc maintenance {} {
     incr maintenance_ticks
     if {$maintenance_ticks % 6 == 0} { prune-worktrees; prune-deps }
     if {$maintenance_ticks % 360 == 0} sweep-tmp
-    after 10000 maintenance
 }
 
 # ── Scheduled jobs ──────────────────────────────────────────────────────────────

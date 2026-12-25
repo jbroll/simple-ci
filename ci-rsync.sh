@@ -12,32 +12,8 @@
 # rsync run as $CI_JOB_USER when it is set, so the job owns its tree.
 # Prints the job ID to stderr (visible to the rsync client).
 #
-# WHAT GETS TESTED — base + overlay (read this before assuming "it tests the
-# pushed commit"):
-#   1. BASE: `git fetch origin` then `ci-checkout.sh <clone> origin/HEAD <worktree>`.
-#      origin/HEAD is the last commit pushed to the upstream remote. This is
-#      ONLY a starting point — NOT what gets tested as-is.
-#   2. OVERLAY: the client's `sci push` rsyncs the developer's ENTIRE local
-#      working tree onto that worktree, WITH --delete so it MIRRORS:
-#        rsync -a --checksum --delete $CI_RSYNC_ARGS --filter=':- .gitignore' --exclude=.git . DEST
-#      There is NO `--exclude='*'`, so `-a .` copies every local file that is not
-#      gitignored and not .git — INCLUDING tracked source like packages/*/src — and
-#      --delete removes base files your tree lacks, so a locally DELETED file is
-#      deleted in the worktree too. Excluded paths (.git and gitignored artifacts
-#      like node_modules/dist) are protected from --delete.
-#   => The tested tree's tracked files EXACTLY match your local working tree.
-#      Local UNCOMMITTED / UNPUSHED changes — adds, edits, AND deletes — are all
-#      tested. The base only contributes .git plus gitignored artifacts the overlay
-#      doesn't send.
-#   The CI_RSYNC_ARGS `--include` rules (in a repo's ci/simple-ci.conf) exist
-#   ONLY to force gitignored dirs (e.g. generated example/test corpora) INTO the
-#   overlay despite the .gitignore filter. They do NOT restrict the overlay to
-#   those paths — without a trailing `--exclude='*'`, everything non-ignored
-#   still syncs.
-#   COMMON MISCONCEPTION: "the printed 'checked out <sha>'
-#   means CI tests <sha>." It does not — <sha> is just the BASE; your local tree
-#   is layered on top. To test ONLY a committed/pushed commit with no local
-#   overlay, use the HTTP path (POST /job with repo+commit+script) instead.
+# The files of the checkout are replaced by the client's (--delete). What stays
+# is .git, and any committed file that .gitignore names.
 
 set -euo pipefail
 
@@ -182,6 +158,7 @@ if ! as_job "$SCRIPT_DIR/ci-checkout.sh" "$CI_WORKSPACE/$repo" "$BASE" "$WORKTRE
     discard_job
     exit 1
 fi
+echo "base: $BASE (origin/HEAD)"
 
 # ── Run real rsync into the worktree ─────────────────────────────────────────
 args[last]="$WORKTREE/"

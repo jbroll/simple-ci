@@ -101,23 +101,12 @@ sci wait "$job"          # streams the log, exits 0/1 for pass/fail
 `sci push --supersede` kills this session's previous job first when its result is no
 longer wanted.
 
-## 5. Know what actually got tested
+## 5. Read what was tested
 
-The tested tree is **base plus overlay**, and it is not the commit you just made:
-
-1. **Base** — `git fetch origin`, then a checkout of `origin/HEAD`. This is a
-   starting point only.
-2. **Overlay** — `sci push` rsyncs your entire working tree over that worktree with
-   `--checksum --delete`, filtered by `.gitignore` and excluding `.git`.
-
-So the tracked files under test exactly match your working tree, including
-uncommitted and unpushed edits, adds **and** deletes. The base contributes only
-`.git` and gitignored artifacts the overlay does not send — which is what makes
-`node_modules` survive between runs.
-
-`checked out abc1234...` in the output names the **base**, not
-what was tested. To test a committed revision with no local overlay, use the HTTP
-path (`POST /job` with repo + commit + script) instead.
+`sci push` tests the files in your directory as they are, uncommitted edits included.
+It prints them as `testing: /home/you/src/myrepo, HEAD a772119, with uncommitted changes`,
+and `sci wait` repeats that with the result. To test a commit instead, use the
+[HTTP path](../README.md#two-submission-paths).
 
 ## Using this from a pre-commit gate
 
@@ -135,6 +124,5 @@ see its README. Everything on this page applies underneath either way.
 | `ssh: connect ... timed out`, `rsync error (code 255)` | No reachable host. Run `sci host`; add a tunnel entry to `CI_HOSTS`. |
 | Push rejected immediately | No `~/ci-workspace/<repo>/.git` on the build host (step 2), or a repo name that does not match the push target. |
 | `CI_HOST must be set in simple-ci.conf` | No config found in any of the four locations. The repo's template is intentionally incomplete. |
-| Job runs but tests an old tree | Reading the `checked out` sha as the tested revision. It is the base; your working tree is layered on top. |
 | Job passes locally, fails on the host | Environment the script assumes but does not set. Secrets and ports belong inside the script or a setup callback it sources. Sibling `file:` repos go in `CI_DEPS` in `ci/simple-ci.conf`. |
 | Two jobs collide on a port | Fixed ports in a test config. `CI_SLOT_INDEX` (0..`CI_WORKERS`-1) is exported per job; derive ports from it. |

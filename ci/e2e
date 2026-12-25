@@ -110,6 +110,25 @@ if [[ -n "$id" ]] && grep -q 'echo NO' "$CI_WORKTREES/demo-$id/demo/ci/ok"; then
     ok "push sends an edit with an unchanged size and mtime"
 else no "push sends an edit with an unchanged size and mtime" "id=$id $(cat "$WORK/push.log")"; fi
 
+# Push and wait name the tested files, not only the commit under them.
+wait_for() {
+    (cd "$PUSH_SRC" && env HOME="$WORK" XDG_CACHE_HOME="$WORK/cache" CI_CONF="$WORK/push.conf" \
+        CI_WAIT_INTERVAL=1 "$REPO/sci" wait "$1" 2>/dev/null) || true
+}
+tested="$PUSH_SRC, HEAD $(git -C "$PUSH_SRC" rev-parse --short HEAD), with uncommitted changes"
+if grep -qxF "testing: $tested" "$WORK/push.log" && grep -qxF "base: $COMMIT (origin/HEAD)" "$WORK/push.log"; then
+    ok "push names the base and the tested files"
+else no "push names the base and the tested files" "$(cat "$WORK/push.log")"; fi
+out=$(wait_for "${id:0:8}")
+if [[ "$out" == *"  tested: $tested" ]]; then ok "wait names the tested files"
+else no "wait names the tested files" "$out"; fi
+git -C "$PUSH_SRC" checkout -q ci/ok
+id=$(cd "$PUSH_SRC" && env HOME="$WORK" XDG_CACHE_HOME="$WORK/cache" CI_CONF="$WORK/push.conf" \
+    CI_RSYNC_ARGS='' RSYNC_RSH="$WORK/local-rsh" "$REPO/sci" push demo/bad 2>"$WORK/push.log") || true
+out=$(wait_for "$id")
+if [[ "$out" == *"  tested: ${tested%, *}, clean"* ]]; then ok "a failed job names the tested files"
+else no "a failed job names the tested files" "$out"; fi
+
 # The server's user must be able to enter a checkout pushed from a mktemp directory.
 PRIVATE_SRC=$(mktemp -d "$WORK/private.XXXX")
 cp -a "$PUSH_SRC/." "$PRIVATE_SRC/"; chmod 700 "$PRIVATE_SRC"

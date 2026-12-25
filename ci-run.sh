@@ -135,7 +135,11 @@ as_job mkdir -p -m 700 "$JOBTMP"
     export TMPDIR="$JOBTMP" TMP="$JOBTMP" TEMP="$JOBTMP"
     echo "=== simple-ci job $ID ==="
     echo "repo:    $REPO"
-    echo "commit:  $COMMIT  (base for rsync pushes; tested tree includes the local overlay)"
+    if [ -n "$PREBUILT" ]; then
+        echo "base:    $COMMIT  (origin/HEAD, replaced by the files that were pushed)"
+    else
+        echo "commit:  $COMMIT"
+    fi
     echo "script:  ci/$SCRIPT"
     [ -n "$TAG"      ] && echo "tag:     $TAG"
     [ -n "$SUBDIR"   ] && echo "subdir:  $SUBDIR"

@@ -19,4 +19,3 @@ if url=$(base config --get remote.origin.url); then git -C "$dir" remote add ori
 base for-each-ref --format='create %(refname) %(objectname)' refs/remotes/origin refs/tags |
     git -C "$dir" update-ref --stdin
 git -C "$dir" checkout -q --detach "$commit"
-echo "checked out $(git -C "$dir" rev-parse HEAD)"

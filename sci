@@ -127,10 +127,9 @@ EOF
         push) cat <<'EOF'
 Usage: sci push REPO[/SUBDIR]/SCRIPT [-t TAG|--tag TAG] [--supersede]
 
-  Rsync the current directory to the CI server and queue a job.
-  BASE is origin/HEAD; the tested tree is BASE plus your local working
-  tree overlaid, so BASE is not the tested commit.
-  Prints the job ID to stdout.
+  Rsync the current directory to the CI server and queue a job that tests
+  its files as they are, less those that .gitignore names.
+  Prints what is tested to stderr and the job ID to stdout.
 
   -t TAG        human tag for this job (^[a-zA-Z0-9._-]{1,64}$). Shown by
                 sci stat and usable anywhere a job ID works while unique.
@@ -139,7 +138,8 @@ Usage: sci push REPO[/SUBDIR]/SCRIPT [-t TAG|--tag TAG] [--supersede]
 
   Each push queues an independent job; earlier jobs keep running.
   Concurrent pushes from one session are serialized by a lock.
-  Session state (the last job id): ~/.cache/sci/sessions/<sha>.job
+  Session state: ~/.cache/sci/sessions/<sha>.job (the last job id) and
+  JOB-ID.tested (what the push sent, shown by sci wait, kept 7 days).
 
   Optional env:
     CI_RSYNC_ARGS   extra rsync args (e.g. --include rules)
@@ -149,8 +149,9 @@ EOF
 Usage: sci wait JOB-ID|TAG
 
   Wait for a job to finish, then print a SUMMARY to stdout:
-    pass  → one line (the runner's "N passed" summary).
+    pass  → the runner's "N passed" summary in one line.
     fail  → noise-filtered, length-bounded extract + a `sci log` pointer.
+  For a job pushed from this machine, a second line says what was tested.
   Use `sci log JOB-ID` for the complete raw log.
   Exits 0 on pass, 1 on fail/killed, 2 on unexpected status.
 
@@ -314,6 +315,25 @@ _session_sha() {
     printf '%s|%s' "$worktree" "$script" | sha256sum | cut -c1-12
 }
 
+# What `sci push` sends from the current directory, in words. Taken before the
+# rsync, so an edit made during the transfer is not in it.
+_tested_tree() {
+    local head changes
+    if ! head=$(git rev-parse --short HEAD 2>/dev/null); then
+        printf '%s' "$PWD"
+        return
+    fi
+    changes=clean
+    [[ -z "$(git status --porcelain)" ]] || changes="with uncommitted changes"
+    printf '%s, HEAD %s, %s' "$PWD" "$head" "$changes"
+}
+
+_print_tested() {
+    local file
+    file="$(_session_dir)/$1.tested"
+    [[ ! -f "$file" ]] || printf '  tested: %s\n' "$(<"$file")"
+}
+
 # ── push ──────────────────────────────────────────────────────────────────────
 cmd_push() {
     load_conf
@@ -371,7 +391,8 @@ cmd_push() {
         fi
     fi
 
-    local tmp
+    local tmp tested
+    tested=$(_tested_tree)
     tmp=$(mktemp)
     trap 'rm -f "${tmp:-}"' EXIT
 
@@ -394,11 +415,14 @@ cmd_push() {
         . "$CI_HOST:$script_arg${tag:++$tag}" 2>"$tmp" || { cat "$tmp" >&2; exit 1; }
 
     cat "$tmp" >&2
+    printf 'testing: %s\n' "$tested" >&2
 
     local job_id
     job_id=$(sed -n 's/ci-job: \([0-9a-f]*\) queued.*/\1/p' "$tmp")
     if [[ -n "$job_id" ]]; then
         printf '%s\n' "$job_id" > "$session_file"
+        printf '%s\n' "$tested" > "$session_dir/$job_id.tested"
+        find "$session_dir" -name '*.tested' -mtime +7 -delete
     fi
     [[ -n "$job_id" ]] && printf '%s\n' "$job_id"
 }
@@ -517,10 +541,12 @@ cmd_wait() {
             pass)
                 printf ' %s\n' "$state" >&2
                 _summarize_pass "$id"
+                _print_tested "$(printf '%s' "$resp" | jq -r '.id')"
                 exit 0
                 ;;
             fail|killed)
                 printf ' %s\n' "$state" >&2
+                _print_tested "$(printf '%s' "$resp" | jq -r '.id')"
                 "${CURL[@]}" "$CI_SERVER_URL/log/$id" | _summarize_fail "$id"
                 exit 1
                 ;;

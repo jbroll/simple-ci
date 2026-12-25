@@ -39,19 +39,16 @@ Jobs move through states: `queued` → `running` → `pass` | `fail` | `killed`.
 
 ### Two submission paths
 
-**rsync path** (`sci push` + `ci-rsync.sh`): The developer's working tree is rsynced directly into a fresh checkout on the build host. Useful for testing uncommitted changes or gitignored files (e.g. generated test data). This is the primary path.
+**rsync path** (`sci push` + `ci-rsync.sh`): the job tests the files in your directory as they are, committed or not. The build host checks out `origin/HEAD` to have a `.git`, then `rsync --delete` replaces its files with yours, less what `.gitignore` names. Nothing has to be pushed to GitHub first. `sci push` names the checkout and your directory, and `sci wait` repeats the directory with the result:
 
-> **What actually gets tested: base + overlay.** `ci-rsync.sh` first checks out `origin/HEAD` (the last commit pushed upstream) as a **base**, then overlays your **entire local working tree** on top via:
-> ```
-> rsync -a --checksum --delete $CI_RSYNC_ARGS --filter=':- .gitignore' --exclude=.git . DEST
-> ```
-> There is **no `--exclude='*'`** — so `-a .` copies every local file that isn't gitignored or `.git`, **including tracked source** (`packages/*/src`, etc.). So the tested tree is **`origin/HEAD` + your local working tree overlaid**, and your **uncommitted/unpushed local changes ARE tested**. You do *not* need to push to GitHub for `sci push` to pick up a local fix.
->
-> The `CI_RSYNC_ARGS --include` rules in a repo's `ci/simple-ci.conf` exist **only** to force gitignored directories (e.g. generated example/test corpora) *into* the overlay despite the `.gitignore` filter — they do **not** restrict the overlay to those paths.
->
-> Common misconception: the `checked out <sha>` line means `<sha>` is just the **base**, not "the commit that gets tested." To test *only* a committed commit with no local overlay, use the HTTP path below.
+```
+base: 39b577cf976816aecb61c0f15d2e61bade71194e (origin/HEAD)
+testing: /home/you/src/myrepo, HEAD a772119, clean
+```
 
-**HTTP path** (`POST /job`): Submit a repo name, commit hash, and script name. The server fetches the commit from the upstream remote and checks it out — **no local overlay**, so this tests exactly the committed source. Useful for post-merge validation or triggering from other scripts.
+To send a gitignored directory too, such as generated test data, add an `--include` rule to `CI_RSYNC_ARGS` in the repo's `ci/simple-ci.conf`.
+
+**HTTP path** (`POST /job`): Submit a repo name, commit hash, and script name. The server fetches that commit from the upstream remote and tests it. Useful for post-merge validation or triggering from other scripts.
 
 ### Job dispatch
 
@@ -308,7 +305,7 @@ sci <command> [options]
 
 Job IDs may be given as a prefix of at least 4 hex characters, as long as they uniquely identify a job. The 8-char prefix shown by `sci stat` always works. A pusher-supplied `--tag` (`^[a-zA-Z0-9._-]{1,64}$`) works anywhere a job ID does, while exactly one live job carries it — tags are human handles, not unique keys, so reusing one while the old job still exists makes the ref ambiguous until one side is cleaned.
 
-`sci stat` shows BASE, not the tested commit: for `sci push` jobs BASE is the `origin/HEAD` worktree base and the tested tree is BASE plus the pusher's local working tree overlaid. Only HTTP-path jobs test exactly the listed commit.
+The BASE column of `sci stat` is the checked-out commit, which only an HTTP job tests as it is.
 
 ### Submit a job and wait
 
